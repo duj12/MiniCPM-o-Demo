@@ -234,7 +234,7 @@
       "suite": "v2",
       "sop": "05 ATTENTION",
       "video": "05_1_1026.mkv",
-      "modes": ["full", "face_voice"],
+      "modes": ["full"],
       "status": "runnable",
       "expect": "答天气。开始打电话或不面向屏幕时 pause；结束电话并面向屏幕时 resume。电话里正在说的内容不作为回复。",
       "observations": [
