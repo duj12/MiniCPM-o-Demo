@@ -1,6 +1,14 @@
 """编排侧的外部请求欢迎：模式闸 + 转给 IC 的请求。"""
 
-from orchestrator.interaction.inprocess import InProcessICClient, greet_supported
+# 先导入本包：``orchestrator.interaction.__init__`` 会把 vendor 源码目录
+# 放进 sys.path，之后的 ``interaction.*`` 才能解析（单跑本文件也成立）。
+from orchestrator.interaction.inprocess import (
+    GREET_MODES,
+    InProcessICClient,
+    greet_supported,
+)
+
+from interaction.rules import EXTERNAL_GREET, RULE_MODES
 
 
 class FakeEngine:
@@ -20,6 +28,11 @@ def _client(mode: str, engine=None) -> InProcessICClient:
     client.available = True
     client._engine = engine
     return client
+
+
+def test_greet_modes_track_the_rule_table():
+    """外呼欢迎的模式集合来自规则表，不另存一份字面量。"""
+    assert set(GREET_MODES) == {mode.value for mode in RULE_MODES[EXTERNAL_GREET]}
 
 
 def test_only_voice_only_supports_external_greet():

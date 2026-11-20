@@ -2863,9 +2863,10 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- 感知模式 ----
     # 三种模式：完整版（VLM+人脸+语音）/ 人脸+语音 / 纯语音。
     # 在 hello 的 caps 里声明；按模式抑制对应输入（见 main_async 的抽帧）。
+    from orchestrator.config import PERCEPTION_MODES
     p.add_argument(
         "--perception-mode", default="full",
-        choices=["full", "face_voice", "voice_only"],
+        choices=list(PERCEPTION_MODES),
         help="本场回放的感知模式（默认 full）。voice_only 不送任何视频帧，"
              "face_voice 不送 Omni 帧；模式会写进 session.start 的 caps")
     return p

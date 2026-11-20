@@ -1,6 +1,8 @@
 import json
 
 from orchestrator.config import (
+    PERCEPTION_MODES,
+    PerceptionMode,
     Settings,
     normalize_perception_mode,
     perception_mode_from_hello,
@@ -8,6 +10,11 @@ from orchestrator.config import (
 )
 from orchestrator.interaction.inprocess import InProcessICClient
 from orchestrator.protocol import SessionReady, to_json
+
+
+def test_mode_list_derives_from_the_enum():
+    """新增模式只改枚举：编排侧的清单跟着走。"""
+    assert PERCEPTION_MODES == tuple(mode.value for mode in PerceptionMode)
 
 
 def test_normalize_accepts_aliases_and_rejects_unknown():

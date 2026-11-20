@@ -5,18 +5,32 @@
 """
 from __future__ import annotations
 
+# 模式定义只有枚举这一处；能力集合从 has_face / has_vision 派生，
+# 新增模式时不用再同步几个字面量元组。
+from orchestrator.config import PerceptionMode
+
 #: 需要人脸的模式。纯语音不初始化人脸、不跑人脸 worker。
-FACE_MODES = ("full", "face_voice")
+FACE_MODES = tuple(mode.value for mode in PerceptionMode if mode.has_face)
 #: 需要视觉的模式。人脸+语音只用人脸，不跑 Omni / VLM。
-VISION_MODES = ("full",)
+VISION_MODES = tuple(mode.value for mode in PerceptionMode if mode.has_vision)
 
 
 def uses_face(mode: str) -> bool:
+    # 不认识的字符串一律 False：模式是静态声明，猜错比不启用更危险。
     return mode in FACE_MODES
 
 
 def uses_vision(mode: str) -> bool:
     return mode in VISION_MODES
+
+
+def describe_enabled(mode: str, configured: bool) -> bool:
+    """Omni 描述是否真的跑：环境开关与「本模式有视觉」取与。
+
+    face_voice / voice_only 不跑 Omni 视觉，描述自然也不能开 —— 否则
+    GREET 会派全量描述、滚动循环也会空转（帧被模式挡掉）。
+    """
+    return bool(configured) and uses_vision(mode)
 
 
 def wants_video_message(mode: str, msg_type: str) -> bool:

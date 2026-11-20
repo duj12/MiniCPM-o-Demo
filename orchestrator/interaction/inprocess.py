@@ -8,6 +8,8 @@ import logging
 import os
 from typing import Any, Callable, Optional
 from .client import _signature_accepts
+# 本包 __init__ 已把 vendor 源码目录放进 sys.path；模式表只有 IC 那一份。
+from interaction.rules import EXTERNAL_GREET, RULE_MODES
 logger = logging.getLogger(__name__)
 _MAX_FAIL_METHODS = 64
 _SESSION_QUESTION = "对着当前会话"
@@ -20,8 +22,8 @@ _SESSION_QUESTION_BODY = {
     },
 }
 
-#: 外部请求欢迎只在纯语音开放：另外两种模式有自动欢迎。
-GREET_MODES = ("voice_only",)
+#: 外部请求欢迎只在纯语音开放：从规则表派生，别另写一份字面量。
+GREET_MODES = tuple(mode.value for mode in RULE_MODES[EXTERNAL_GREET])
 
 
 def greet_supported(perception_mode: str) -> bool:

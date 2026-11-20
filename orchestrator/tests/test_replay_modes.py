@@ -17,6 +17,13 @@ def _args(argv):
     return orchestrator_replay.build_parser().parse_args(argv)
 
 
+def test_replay_and_suite_share_the_mode_list():
+    from orchestrator.config import PERCEPTION_MODES
+    assert run_suite.MODES == tuple(PERCEPTION_MODES)
+    assert _args(["--audio", "x.wav", "--perception-mode",
+                  PERCEPTION_MODES[-1]]).perception_mode == PERCEPTION_MODES[-1]
+
+
 def test_mode_argument_defaults_to_full():
     assert _args(["--audio", "x.wav"]).perception_mode == "full"
 

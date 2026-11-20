@@ -5,11 +5,20 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+
+# 感知模式的定义只在 InteractionCore 的枚举里维护；这里按源码目录引用，
+# 不要求额外安装（与 ``orchestrator.interaction`` 同一套路径约定）。
+_VENDOR = Path(__file__).resolve().parents[1] / "vendor" / "interactioncore"
+if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR))
+
+from interaction.perception import PerceptionMode  # noqa: E402
 
 # ---------------- 外部服务默认地址（阶段 0 实测确认） ---------------- #
 
@@ -407,25 +416,19 @@ class Settings:
         return s
 
 
-PERCEPTION_MODES = ("full", "face_voice", "voice_only")
-
-_PERCEPTION_ALIASES = {
-    "complete": "full",
-    "full_vision": "full",
-    "face": "face_voice",
-    "facevoice": "face_voice",
-    "voice": "voice_only",
-    "voiceonly": "voice_only",
-}
+#: 三种模式的字符串值 —— 从枚举派生，新增模式不用再改这一行。
+PERCEPTION_MODES = tuple(mode.value for mode in PerceptionMode)
 
 
 def normalize_perception_mode(value: object) -> Optional[str]:
-    """把外部写法归一成三种模式之一；不认识返回 ``None``。"""
+    """把外部写法归一成三种模式之一；不认识返回 ``None``。
+
+    别名归一只有一处（``PerceptionMode.try_parse``）。
+    """
     if value is None:
         return None
-    text = str(value).strip().lower().replace("-", "_")
-    text = _PERCEPTION_ALIASES.get(text, text)
-    return text if text in PERCEPTION_MODES else None
+    parsed = PerceptionMode.try_parse(value)
+    return parsed.value if parsed is not None else None
 
 
 def perception_mode_from_hello(hello: Optional[dict]) -> Optional[str]:

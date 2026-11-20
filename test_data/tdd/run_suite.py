@@ -19,7 +19,9 @@ PY = "/root/miniconda3/envs/orch105/bin/python"
 PORT = os.environ.get("ORCH_REPLAY_PORT", "8100")
 OUT = Path(os.environ.get("ORCH_TDD_OUT", "/tmp/sop_tdd_v2"))
 
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "test_data" / "tdd"))
+from orchestrator.config import PERCEPTION_MODES  # noqa: E402
 from score import blocked_cases, load_cases, runnable_cases, score_paths  # noqa: E402
 
 
@@ -30,8 +32,8 @@ def log(msg: str) -> None:
         fh.write(line + "\n")
 
 
-#: 感知模式。缺省完整版 —— 老用例不用改。
-MODES = ("full", "face_voice", "voice_only")
+#: 感知模式。缺省完整版 —— 老用例不用改。取值从同一份定义派生。
+MODES = tuple(PERCEPTION_MODES)
 DEFAULT_MODE = "full"
 
 
