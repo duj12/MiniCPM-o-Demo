@@ -72,6 +72,10 @@ def replay(clip: dict, mode: str = DEFAULT_MODE) -> tuple[Path, Path, int]:
         "--drain-s", "40",
         "--wait-reply-s", "20",
     ]
+    # 本地/影子编排服务可能只跑明文 HTTP；默认 wss 会变成
+    # "SSL: WRONG_VERSION_NUMBER"。设 ORCH_REPLAY_WS=1 走 ws://。
+    if os.environ.get("ORCH_REPLAY_WS", "").strip().lower() in ("1", "true", "yes", "on"):
+        cmd.append("--ws")
     t0 = time.monotonic()
     try:
         with rlog.open("w", encoding="utf-8") as fo:
