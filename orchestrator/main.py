@@ -1220,6 +1220,65 @@ def create_app(cfg: Settings):
                     sess.session_id, reason)
         return {"ok": True, "session_id": sess.session_id, "reason": reason}
 
+    @app.post("/v1/ic/greet")
+    async def ic_greet(request: Request):
+        """**外部服务请求一次欢迎**（纯语音专用）。
+
+        纯语音没有自动欢迎：没有人脸在场证据，IC 不会自己开口。外部服务
+        （取号机、闸机、导览屏……）在识别到访客后调这里。
+
+        返回 ``status``：
+          · ``accepted`` —— 现在就执行（下一拍 IC 出 GREET）
+          · ``deferred`` —— 正在播报 / 用户正在说，排队；约 10 秒没轮到就丢弃
+          · ``ignored``  —— 模式不支持 / IC 不可用
+
+        话术复用既有的 15（通用）/ 16（带称呼），不新增编号。
+        """
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            pass
+        sess = _find_session(request)
+        if sess is None:
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "status": "ignored",
+                         "error": "找不到活跃会话"})
+        from orchestrator.interaction.inprocess import greet_supported
+
+        if not greet_supported(sess.perception_mode):
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "status": "ignored",
+                         "reason": "mode_unsupported",
+                         "perception_mode": sess.perception_mode,
+                         "error": f"感知模式 {sess.perception_mode} 不支持"
+                                  "外部请求欢迎（只有 voice_only 支持）",
+                         "session_id": sess.session_id})
+        ic = getattr(getattr(sess, "interaction", None), "ic", None)
+        if ic is None:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "status": "ignored", "reason": "ic_unavailable",
+                         "error": "本会话没有 IC（降级为直通模式）",
+                         "session_id": sess.session_id})
+        status = ic.request_greet(
+            display_name=body.get("display_name"),
+            identity_id=body.get("identity_id"),
+            reason=body.get("reason"),
+        )
+        if status == "ignored":
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "status": "ignored", "reason": "ic_unavailable",
+                         "error": "IC 不接受请求欢迎（未连接或版本过旧）",
+                         "session_id": sess.session_id})
+        logger.info("[%s] 外部请求欢迎：%s（%s）", sess.session_id, status,
+                    body.get("display_name") or "未带称呼")
+        return {"ok": True, "status": status, "session_id": sess.session_id,
+                "perception_mode": sess.perception_mode}
+
     # ---- 软打断：暂停 / 续播 ------------------------------------------- #
     #
     # 与 `/v1/stop` 的硬中断配对使用。IC 判「用户可能只是插了一嘴」时：

@@ -20,6 +20,14 @@ _SESSION_QUESTION_BODY = {
     },
 }
 
+#: 外部请求欢迎只在纯语音开放：另外两种模式有自动欢迎。
+GREET_MODES = ("voice_only",)
+
+
+def greet_supported(perception_mode: str) -> bool:
+    return perception_mode in GREET_MODES
+
+
 _CONF_FIELDS: dict[str, tuple[str, ...]] = {
     "apply_face": ("face_present_confidence",),
     "apply_lip": ("lip_speaking_confidence",),
@@ -213,6 +221,31 @@ class InProcessICClient:
             return False
         self._engine.end_session()
         return True
+
+    def request_greet(self, *, display_name: Optional[str] = None,
+                      identity_id: Optional[str] = None,
+                      reason: Optional[str] = None) -> str:
+        """外部服务经编排请求一次欢迎。返回 accepted / deferred / ignored。
+
+        只在纯语音可用；别的模式返回 ``ignored``（路由层再翻成
+        「模式不支持」）。IC 版本太旧、没有这个方法时同样返回 ``ignored``
+        —— 不能假装接受了。
+        """
+        if not greet_supported(self.perception_mode):
+            return "ignored"
+        engine = self._engine
+        if not self.available or engine is None:
+            return "ignored"
+        fn = getattr(engine, "request_greet", None)
+        if fn is None:
+            return "ignored"
+        try:
+            return str(fn(display_name=display_name, identity_id=identity_id,
+                          reason=reason))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] 请求欢迎失败: %s: %s",
+                           self.owner_key, type(exc).__name__, exc)
+            return "ignored"
 
     async def tick(self, dt_ms: int = 0):
         if not self.available:
