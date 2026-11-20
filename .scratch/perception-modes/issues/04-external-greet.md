@@ -1,7 +1,7 @@
 # 04 — 外部请求欢迎
 
 Type: task
-Status: open
+Status: resolved
 Blocked by: 01, 02
 
 ## Goal
@@ -20,3 +20,12 @@ Blocked by: 01, 02
 ## Notes
 
 欢迎动作复用现有 15 / 16 / 17，不新增编号。
+
+## Result
+
+- IC：`Engine.request_greet(display_name=, identity_id=, reason=)`；空闲（IDLE/LISTENING、无播报、无 pending、用户没在说）下一拍执行，忙时排队，`external_greet_ttl_ms`（10s）过期丢弃。返回 `accepted` / `deferred` / `ignored`。
+- 话术复用 15 / 16：带称呼走 16 的熟人话术，否则走 15；动作与播报事件带 `greet_source=external`，自动欢迎为 `auto`；快照 `session.greet_source` 可见。
+- 执行后 `greet_spoken=True`、进入 GREETING；纯语音不装配软退出，不会 10 秒后自行 END。
+- 其他模式：IC 直接返回 `ignored`；编排 `POST /v1/ic/greet` 返回 409 `mode_unsupported`，IC 不在线返回 503。
+- 单测：IC 8 条（空闲带/不带称呼、忙时排队后执行、用户说话时排队、过期丢弃、其他模式拒绝、不软退、快照）；编排 4 条（模式闸、转发、旧 IC/未连接拒绝）。IC 全量 374 条通过。
+- 提交：子模块 `24e26d9`，主仓（编排接口与指针）。
