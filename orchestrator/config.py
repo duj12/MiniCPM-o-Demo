@@ -116,6 +116,9 @@ class Settings:
     agent_mcp_servers: list = field(default_factory=list)
     ic_report_interval_s: float = field(default_factory=lambda: float(
         os.environ.get("ORCH_IC_REPORT_S", "10")))
+    #: 感知模式：full / face_voice / voice_only。环境变量优先于客户端声明。
+    perception_mode: str = field(default_factory=lambda: os.environ.get(
+        "ORCH_PERCEPTION_MODE", "full"))
 
     # TTS 参数
     tts_type: str = "mltts"
@@ -399,3 +402,61 @@ class Settings:
         if os.environ.get("ORCH_ENABLE_FACE"):
             s.enable_face = os.environ["ORCH_ENABLE_FACE"] not in ("0", "false", "")
         return s
+
+
+PERCEPTION_MODES = ("full", "face_voice", "voice_only")
+
+_PERCEPTION_ALIASES = {
+    "complete": "full",
+    "full_vision": "full",
+    "face": "face_voice",
+    "facevoice": "face_voice",
+    "voice": "voice_only",
+    "voiceonly": "voice_only",
+}
+
+
+def normalize_perception_mode(value: object) -> Optional[str]:
+    """把外部写法归一成三种模式之一；不认识返回 ``None``。"""
+    if value is None:
+        return None
+    text = str(value).strip().lower().replace("-", "_")
+    text = _PERCEPTION_ALIASES.get(text, text)
+    return text if text in PERCEPTION_MODES else None
+
+
+def perception_mode_from_hello(hello: Optional[dict]) -> Optional[str]:
+    """从 session.start 里取终端声明的模式。
+
+    支持 ``hello["perception_mode"]``，也支持 ``caps`` 里的
+    ``"perception_mode:<value>"`` 字符串或 ``{"perception_mode": ...}``。
+    """
+    if not hello:
+        return None
+    declared = normalize_perception_mode(hello.get("perception_mode"))
+    if declared:
+        return declared
+    for item in hello.get("caps") or []:
+        if isinstance(item, str) and item.startswith("perception_mode:"):
+            declared = normalize_perception_mode(item.split(":", 1)[1])
+            if declared:
+                return declared
+        elif isinstance(item, dict):
+            declared = normalize_perception_mode(item.get("perception_mode"))
+            if declared:
+                return declared
+    return None
+
+
+def resolve_perception_mode(configured: object,
+                            hello: Optional[dict]) -> tuple[str, str]:
+    """返回 ``(mode, source)``；环境变量覆盖客户端声明。"""
+    env = normalize_perception_mode(configured)
+    declared = perception_mode_from_hello(hello)
+    if env and declared and env != declared:
+        return env, "env-overrides-caps"
+    if env:
+        return env, "env"
+    if declared:
+        return declared, "caps"
+    return "full", "default"

@@ -156,6 +156,8 @@ class SessionReady:
     #: 但只有在服务端明确要（8768 的 8PCM 门控）时才塞进消息 —— 否则
     #: 8ch@16k = 341KB/s 的 base64 全白费（8767 会直接忽略该字段）。
     face_pcm8: bool = False
+    #: 本次会话生效的感知模式：full / face_voice / voice_only。
+    perception_mode: str = "full"
     #: 客户端**是否应该**在 ``audio`` 消息里带 ``pcm8_base64``。
     #:
     #: = ``face_pcm8``（8768 门控要）**或** 本次会话开了录制且

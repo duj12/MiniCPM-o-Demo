@@ -157,7 +157,8 @@ class InteractionDownstream:
                  agent_mcp_servers: Optional[list] = None,
                  omni_state: bool = False,
                  state_conf_in_text: bool = True,
-                 state_slots: str = "") -> None:
+                 state_slots: str = "",
+                 perception_mode: str = "full") -> None:
         self._desc_enabled = bool(omni_describe)
         #: state head 是否在跑（`ORCH_STATE_HEAD`）。**只影响发布节奏**：
         #: 开 ⇒ 视觉快照由 `OmniState` 那一侧统一发布，文本描述只更新
@@ -233,10 +234,12 @@ class InteractionDownstream:
         self._agent_target = agent_url
         self._agent_mcp_servers = agent_mcp_servers
         from .inprocess import InProcessICClient
+        self._perception_mode = perception_mode
         self.ic = InProcessICClient(
             session_id,
             on_agent_event=lambda event: self._events.put(("action", event)),
-            on_expression_event=lambda event: self._events.put(("expression", event)))
+            on_expression_event=lambda event: self._events.put(("expression", event)),
+            perception_mode=perception_mode)
         self.agent = self._make_agent()
         #: `(action_type, sop, text)` 回调 —— 给 UI/日志用（可选）
         self._on_action = on_action

@@ -54,8 +54,10 @@ class InProcessICClient:
     def __init__(self, session_id: str = "", *,
                  on_agent_event: Callable[[dict], None] | None = None,
                  on_expression_event: Callable[[dict], None] | None = None,
-                 thresholds: Any = None):
+                 thresholds: Any = None,
+                 perception_mode: str = "full"):
         self.owner_key = session_id
+        self.perception_mode = perception_mode
         self.target = "inprocess"
         self._on_agent_event = on_agent_event
         self._on_expression_event = on_expression_event
@@ -90,7 +92,8 @@ class InProcessICClient:
             self._decision_probe = probe
             self._agent_sink = agent_sink
             self._engine = Engine(agent_sink=agent_sink, expression_sink=expression_sink,
-                                  thresholds=self._thresholds, decision_probe=probe)
+                                  thresholds=self._thresholds, decision_probe=probe,
+                                  perception=self.perception_mode)
             self.available = True
             self.error = None
             return True

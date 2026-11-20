@@ -61,6 +61,8 @@ class OrchestratorSession:
     def __init__(self, session_id: str, config: Dict[str, Any]) -> None:
         self.session_id = session_id
         self.config = config
+        #: 感知模式（full / face_voice / voice_only），由 session.start 或环境变量决定。
+        self.perception_mode: str = "full"
         self.clock = SampleClock(SR)
         self.closed = False
         self.error: Optional[str] = None

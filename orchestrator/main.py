@@ -34,7 +34,7 @@ from orchestrator.downstream.interface import Cancel  # noqa: E402
 # 所有注解都延迟成字符串，FastAPI 在**模块全局命名空间**里解析它们。
 # 放在函数内 import 会导致 ``NameError: name 'WebSocket' is not defined``。
 
-from orchestrator.config import Settings  # noqa: E402
+from orchestrator.config import Settings, resolve_perception_mode  # noqa: E402
 from orchestrator.protocol import (  # noqa: E402
     AudioChunk,
     ErrorMsg,
@@ -216,6 +216,15 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
     """
     sess = OrchestratorSession(sid, config=vars(cfg))
     sess.send_to_client = send_to_client
+    # 感知模式：终端在 session.start 里声明，环境变量优先。
+    sess.perception_mode, _perception_source = resolve_perception_mode(
+        cfg.perception_mode, hello)
+    if _perception_source == "env-overrides-caps":
+        logger.warning("[%s] 感知模式以环境变量为准: %s（客户端声明被覆盖）",
+                       sid, sess.perception_mode)
+    elif _perception_source != "default":
+        logger.info("[%s] 感知模式: %s（来源 %s）",
+                    sid, sess.perception_mode, _perception_source)
     # 用户选择的 AEC 模式优先于 config 默认值
     if hello and hello.get("aec_mode"):
         sess.aec_mode = str(hello["aec_mode"])
@@ -472,7 +481,8 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
                 omni_describe=cfg.omni_describe,
                 omni_state=cfg.omni_state_head,
                 state_conf_in_text=cfg.omni_state_conf_in_text,
-                state_slots=cfg.omni_state_slots)
+                state_slots=cfg.omni_state_slots,
+                perception_mode=sess.perception_mode)
             # ⚠️ 建连接**必须在这里**（不是 on_session_start）—— 连不上要
             #    立刻决定降级，而不是等会话跑起来才发现没有回复来源。
             if ic_ds.ic.connect():
@@ -814,7 +824,8 @@ async def handle_client(ws, cfg: Settings) -> None:
                           or (cfg.dump_pcm8 and sess.recording))
         await send_to_client(SessionReady(session_id=sid, defaults=_defaults,
                                           face_pcm8=bool(cfg.face_pcm8),
-                                          want_pcm8=_want_pcm8))
+                                          want_pcm8=_want_pcm8,
+                                          perception_mode=sess.perception_mode))
 
         # ---- 后台任务 ----
         # 注意：不用 create_task(name=...)，那是 Python 3.8+ 的 API

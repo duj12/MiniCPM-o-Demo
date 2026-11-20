@@ -1,7 +1,7 @@
 # 01 — PerceptionMode 与会话级装配
 
 Type: task
-Status: open
+Status: resolved
 Blocked by: none
 
 ## Goal
@@ -20,3 +20,9 @@ Blocked by: none
 ## Notes
 
 模式名避开 `SessionMode`。本票不做任何策略行为变化。
+
+## Result
+
+- IC 新增感知模式模块与会话字段；引擎接受声明，结束重置时保留模式；快照输出 `session.perception`。
+- 编排服务读取 hello 的 `perception_mode` 与 `caps` 写法，环境变量覆盖并记录告警；就绪消息回显模式。
+- 单元测试：IC 6 条、编排 6 条全绿；IC 全量 351 条通过。
