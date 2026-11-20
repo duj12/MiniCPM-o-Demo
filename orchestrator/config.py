@@ -117,8 +117,11 @@ class Settings:
     ic_report_interval_s: float = field(default_factory=lambda: float(
         os.environ.get("ORCH_IC_REPORT_S", "10")))
     #: 感知模式：full / face_voice / voice_only。环境变量优先于客户端声明。
+    #: **未设置时留空**，由 ``resolve_perception_mode`` 采用客户端声明、
+    #: 再退到 full。默认写 "full" 会把「没设」伪装成「运维显式覆盖」，让
+    #: 终端声明永远失效（2026-11-20 验收时纯语音回放全部被判成 full）。
     perception_mode: str = field(default_factory=lambda: os.environ.get(
-        "ORCH_PERCEPTION_MODE", "full"))
+        "ORCH_PERCEPTION_MODE", ""))
 
     # TTS 参数
     tts_type: str = "mltts"

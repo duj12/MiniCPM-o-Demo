@@ -1,6 +1,7 @@
 import json
 
 from orchestrator.config import (
+    Settings,
     normalize_perception_mode,
     perception_mode_from_hello,
     resolve_perception_mode,
@@ -33,6 +34,16 @@ def test_resolve_defaults_to_full():
     assert resolve_perception_mode("junk", {}) == ("full", "default")
     assert resolve_perception_mode(None, {"perception_mode": "voice_only"}) == (
         "voice_only", "caps")
+
+
+def test_unset_env_leaves_the_declaration_in_charge(monkeypatch):
+    """未设 ORCH_PERCEPTION_MODE 时不能拿默认值冒充「运维覆盖」。"""
+    monkeypatch.delenv("ORCH_PERCEPTION_MODE", raising=False)
+    cfg = Settings()
+    assert cfg.perception_mode == ""
+    assert resolve_perception_mode(
+        cfg.perception_mode, {"perception_mode": "voice_only"}
+    ) == ("voice_only", "caps")
 
 
 def test_env_overrides_declaration():
