@@ -1,7 +1,7 @@
 # 05 — 判断服务强制依赖与采集端门控
 
 Type: task
-Status: open
+Status: resolved
 Blocked by: 01
 
 ## Goal
@@ -18,3 +18,12 @@ Blocked by: 01
 ## Notes
 
 中途服务掉线不在本票范围（编排服务报错即可）。
+
+## Result
+
+- 新增 `orchestrator/startup.py`：`ORCH_IC_DECISION_PROBE` 被显式关闭、StartLux 连不上或返回 5xx 时启动中止（`SystemExit(2)`），不再静默降级；4xx 视为服务在线。
+- 新增 `orchestrator/perception.py`：`uses_face` / `uses_vision` / `wants_video_message` / `producer_conflicts` 纯函数，模式是采集端唯一依据。
+- 纯语音不装人脸 worker，`video_face` / `video_omni` 在 base64 解码前丢弃（`video_dropped_by_mode` 计数）；人脸+语音与纯语音都不喂 Omni 帧、不换描述人设。
+- 环境变量与模式冲突（`ORCH_ENABLE_FACE`、`ORCH_OMNI_VISION`、`ORCH_OMNI_DESCRIBE`）逐条告警，以模式为准。
+- 单测：`orchestrator/tests/test_startup_and_producers.py` 8 条（关闭探针报错、不可达/5xx 报错、4xx 放行、模式→人脸/视觉/视频消息、冲突告警）。orchestrator 相关 31 条通过。
+- 提交：`66ded2f`。
