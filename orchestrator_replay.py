@@ -1501,6 +1501,18 @@ def _ic_event_record(msg: dict) -> dict:
 # 编排服务客户端
 # ============================================================================
 
+def hello_caps(perception_mode: str = "full") -> List[str]:
+    """session.start 的能力位：锚点协议 + 感知模式声明。"""
+    return ["playback_anchor", f"perception_mode:{perception_mode}"]
+
+
+def frame_plan(perception_mode: str = "full") -> Tuple[bool, bool]:
+    """(要不要抽人脸帧, 要不要抽 Omni 帧)。模式没有的输入根本不抽。"""
+    from orchestrator.perception import uses_face, uses_vision
+
+    return uses_face(perception_mode), uses_vision(perception_mode)
+
+
 class OrchestratorReplayClient:
     """`/v1/orchestrator` 的 Python 客户端（扮演浏览器）。"""
 
@@ -1513,7 +1525,8 @@ class OrchestratorReplayClient:
                  asr_params: Optional[dict] = None,
                  system_prompt: str = "",
                  agent_grpc: str = "",
-                 ic_enabled: Optional[bool] = None) -> None:
+                 ic_enabled: Optional[bool] = None,
+                 perception_mode: str = "full") -> None:
         self.url = url
         self.clock = clock
         self.aec_mode = aec_mode
@@ -1528,6 +1541,8 @@ class OrchestratorReplayClient:
         # Independent Agent connection is owned by the orchestrator.
         self.agent_grpc = agent_grpc
         self.ic_enabled = ic_enabled
+        #: 本场按哪种感知模式回放：在 hello 里声明，并按它抑制输入。
+        self.perception_mode = perception_mode
         #: IC 的 Action 流（收到就记；可选落 JSONL 供 viz 工具用）
         self.ic_actions: List[dict] = []
         self._ic_fh = None
@@ -1597,7 +1612,7 @@ class OrchestratorReplayClient:
             "identity": identity or {"page": "orchestrator-replay"},
             "aec_mode": self.aec_mode,
             # ⚠️ 能力位：没有它服务端就不等 armed 承诺，参考轨退回预测落位
-            "caps": ["playback_anchor"],
+            "caps": hello_caps(self.perception_mode),
             "seeded_delay_samples": 0,
         }
         # 高级参数：**只在有值时发**（空串 = 服务端用默认值）。
@@ -2552,9 +2567,14 @@ async def main_async(args) -> int:
     if args.audio_seconds:
         audio = audio[:int(args.audio_seconds * SR)]
 
+    from orchestrator.perception import uses_face as _mode_uses_face
+    from orchestrator.perception import uses_vision as _mode_uses_vision
+
     face_frames: List[bytes] = []
     omni_frames: List[bytes] = []
-    if args.video:
+    want_face_frames = _mode_uses_face(args.perception_mode)
+    want_omni_frames = _mode_uses_vision(args.perception_mode)
+    if args.video and (want_face_frames or want_omni_frames):
         try:
             fw, fh = (int(x) for x in args.face_size.lower().split("x"))
         except Exception:  # noqa: BLE001
@@ -2567,10 +2587,14 @@ async def main_async(args) -> int:
         #    —— 既有误导性（那是 canvas 的刻度，塞给 ffmpeg 是错的量纲），
         #    又让"和 web 端一致"变成一句空话。现已按实测标定见
         #    ``DEFAULT_JPEG_QV``。
-        face_frames = extract_frames(args.video, args.face_fps, fw, fh,
-                                     DEFAULT_JPEG_QV)
-        omni_frames = extract_frames(args.video, args.omni_fps,
-                                     OMNI_MAX_W, OMNI_MAX_H, DEFAULT_JPEG_QV)
+        # 模式没有的输入不解码：纯语音不抽任何人脸/Omni 帧，人脸+语音不抽 Omni 帧。
+        if want_face_frames:
+            face_frames = extract_frames(args.video, args.face_fps, fw, fh,
+                                         DEFAULT_JPEG_QV)
+        if want_omni_frames:
+            omni_frames = extract_frames(args.video, args.omni_fps,
+                                         OMNI_MAX_W, OMNI_MAX_H,
+                                         DEFAULT_JPEG_QV)
 
     # 默认 wss（服务端现在跑 HTTPS）。要连老式明文服务用 --ws。
     scheme = "ws" if args.ws else "wss"
@@ -2621,7 +2645,8 @@ async def main_async(args) -> int:
         speaker=speaker if play_tts else None, face_log_every=args.face_log_every,
         asr_params=asr_params, system_prompt=args.system_prompt,
         agent_grpc=args.agent_grpc,
-        ic_enabled=(False if args.no_ic else None))
+        ic_enabled=(False if args.no_ic else None),
+        perception_mode=args.perception_mode)
     if asr_params:
         print(f"  ASR 参数覆盖：{asr_params}")
     if args.system_prompt:
@@ -2701,7 +2726,7 @@ async def main_async(args) -> int:
     return 1 if client.error else 0
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="编排服务离线音视频回放客户端",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2830,6 +2855,19 @@ def main() -> None:
                    default=True, help="逐事件打印（默认开）")
     p.add_argument("--no-verbose", dest="verbose", action="store_false",
                    help="关掉逐事件打印")
+    # ---- 感知模式 ----
+    # 三种模式：完整版（VLM+人脸+语音）/ 人脸+语音 / 纯语音。
+    # 在 hello 的 caps 里声明；按模式抑制对应输入（见 main_async 的抽帧）。
+    p.add_argument(
+        "--perception-mode", default="full",
+        choices=["full", "face_voice", "voice_only"],
+        help="本场回放的感知模式（默认 full）。voice_only 不送任何视频帧，"
+             "face_voice 不送 Omni 帧；模式会写进 session.start 的 caps")
+    return p
+
+
+def main() -> None:
+    p = build_parser()
     args = p.parse_args()
 
     # 位置参数按扩展名分流到 --audio / --video

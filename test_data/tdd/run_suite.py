@@ -30,10 +30,36 @@ def log(msg: str) -> None:
         fh.write(line + "\n")
 
 
-def replay(clip: dict) -> tuple[Path, Path, int]:
-    cid = clip["id"]
-    events = OUT / f"{cid}.events.jsonl"
-    rlog = OUT / f"{cid}.replay.log"
+#: 感知模式。缺省完整版 —— 老用例不用改。
+MODES = ("full", "face_voice", "voice_only")
+DEFAULT_MODE = "full"
+
+
+def case_modes(case: dict) -> list[str]:
+    """这条用例适用的模式（缺省 full）。矩阵只决定覆盖范围，不做反向断言。"""
+    declared = case.get("modes") or [DEFAULT_MODE]
+    modes = [str(m) for m in declared]
+    bad = [m for m in modes if m not in MODES]
+    if bad:
+        raise ValueError(f"case {case.get('id')} has unknown modes {bad}")
+    return modes
+
+
+def expand_runs(clips: list[dict]) -> list[tuple[dict, str]]:
+    """按声明展开成 (用例, 模式)；同一段素材不同模式各跑一遍。"""
+    return [(clip, mode) for clip in clips for mode in case_modes(clip)]
+
+
+def run_id(case: dict, mode: str) -> str:
+    """产物名。完整版沿用原 id，别的模式加后缀，避免互相覆盖。"""
+    cid = case["id"]
+    return cid if mode == DEFAULT_MODE else f"{cid}__{mode}"
+
+
+def replay(clip: dict, mode: str = DEFAULT_MODE) -> tuple[Path, Path, int]:
+    rid = run_id(clip, mode)
+    events = OUT / f"{rid}.events.jsonl"
+    rlog = OUT / f"{rid}.replay.log"
     video = ROOT / "test_data" / clip["video"]
     cmd = [
         PY, "-u", str(ROOT / "orchestrator_replay.py"),
@@ -42,6 +68,7 @@ def replay(clip: dict) -> tuple[Path, Path, int]:
         "--ic-events-out", str(events),
         "--no-show", "--mute",
         "--face-size", "1280x720",
+        "--perception-mode", mode,
         "--drain-s", "40",
         "--wait-reply-s", "20",
     ]
@@ -55,7 +82,7 @@ def replay(clip: dict) -> tuple[Path, Path, int]:
     except subprocess.TimeoutExpired:
         code = 124
     log(
-        f"REPLAY {cid} exit={code} wall={time.monotonic() - t0:.0f}s "
+        f"REPLAY {rid} exit={code} wall={time.monotonic() - t0:.0f}s "
         f"bytes={events.stat().st_size if events.is_file() else 0}"
     )
     return events, rlog, code
@@ -67,7 +94,8 @@ def main() -> int:
     wanted = set(sys.argv[1:])
     clips = runnable_cases(cases)
     if wanted:
-        clips = [c for c in clips if c["id"] in wanted or c["suite"] in wanted]
+        clips = [c for c in clips if c["id"] in wanted or c["suite"] in wanted
+                 or any(w.startswith(c["id"] + "__") for w in wanted)]
     blocked = blocked_cases(cases)
     (OUT / "blocked.json").write_text(
         json.dumps(
@@ -80,32 +108,41 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
-    if not clips:
+    runs = expand_runs(clips)
+    # `x__voice_only` 这种写法只跑那一种模式，不跟着把同一条的其他模式也跑掉。
+    specific = {w for w in wanted if "__" in w}
+    if specific:
+        runs = [(c, m) for (c, m) in runs if run_id(c, m) in specific]
+    if not runs:
         log("no runnable clips")
         return 2
     summary = OUT / "summary.jsonl"
     if not wanted:
         summary.write_text("", encoding="utf-8")
         (OUT / "progress.txt").write_text("", encoding="utf-8")
-    log(f"START runnable={len(clips)} blocked={len(blocked)}")
+    log(f"START runnable={len(clips)} runs={len(runs)} blocked={len(blocked)}")
     fails = 0
     counts: dict[str, dict[str, int]] = {}
-    for i, clip in enumerate(clips, 1):
+    for i, (clip, mode) in enumerate(runs, 1):
         video = ROOT / "test_data" / (clip.get("video") or "")
-        log(f"RUN {i}/{len(clips)} {clip['id']}")
+        rid = run_id(clip, mode)
+        log(f"RUN {i}/{len(runs)} {rid}")
         if not video.is_file():
             report = {
-                "id": clip["id"],
+                "id": rid,
                 "suite": clip["suite"],
+                "mode": mode,
                 "verdict": "INCONCLUSIVE",
                 "observations": [],
                 "reason": f"missing video {video}",
             }
         else:
-            events, rlog, code = replay(clip)
+            events, rlog, code = replay(clip, mode)
             report = score_paths(clip, events, rlog)
+            report["id"] = rid
+            report["mode"] = mode
             report["replay_exit"] = code
-        obs_path = OUT / f"{clip['id']}.observation.json"
+        obs_path = OUT / f"{rid}.observation.json"
         obs_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         report["observation_json"] = str(obs_path)
         verdict = report["verdict"]
@@ -114,7 +151,7 @@ def main() -> int:
         if verdict != "PASS":
             fails += 1
         failed_obs = [o for o in report.get("observations") or [] if not o.get("ok")]
-        log(f"SCORE {clip['id']} {verdict} failed={failed_obs}")
+        log(f"SCORE {rid} {verdict} failed={failed_obs}")
         with summary.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(report, ensure_ascii=False) + "\n")
     rollup = {
