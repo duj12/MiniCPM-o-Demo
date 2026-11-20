@@ -1,5 +1,6 @@
 """回放工具与用例清单的感知模式支持。"""
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -70,6 +71,19 @@ def test_runs_expand_per_case_and_mode():
         ("b", "full"),
         ("b", "voice_only"),
     ]
+
+
+def test_playback_reports_after_disconnect_are_dropped():
+    """服务端 drain 完会先断：收尾里再回报播放状态不能把回放判成失败。"""
+    class ClosedSocket:
+        async def send(self, _payload):
+            raise RuntimeError("no close frame received or sent")
+
+    client = orchestrator_replay.OrchestratorReplayClient(
+        "ws://127.0.0.1:1", orchestrator_replay.VirtualClock())
+    client.closed = True
+    client.ws = ClosedSocket()
+    asyncio.run(client.send_playback("r1", "stopped"))
 
 
 def test_run_ids_stay_unique_across_modes():

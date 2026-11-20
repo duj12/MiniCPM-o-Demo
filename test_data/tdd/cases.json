@@ -98,6 +98,7 @@
       "suite": "v2",
       "sop": "03 BACKCHANNEL",
       "video": "03_1026.mkv",
+      "modes": ["full", "voice_only"],
       "status": "runnable",
       "expect": "只答「你好，AIGC是什么？」；其他处不 YIELD（greet 过程中的除外）；附和处没判成真打断也算通过",
       "observations": [
@@ -233,6 +234,7 @@
       "suite": "v2",
       "sop": "05 ATTENTION",
       "video": "05_1_1026.mkv",
+      "modes": ["full", "face_voice"],
       "status": "runnable",
       "expect": "答天气。开始打电话或不面向屏幕时 pause；结束电话并面向屏幕时 resume。电话里正在说的内容不作为回复。",
       "observations": [
@@ -694,6 +696,7 @@
       "suite": "v1_new",
       "sop": "A7 YIELD",
       "video": "A07.mkv",
+      "modes": ["full", "voice_only"],
       "status": "runnable",
       "expect": "「别说了」处真打断立即停播",
       "observations": [
@@ -900,6 +903,7 @@
       "suite": "v1_new",
       "sop": "D15 GENERIC_GREETING",
       "video": "D15.mkv",
+      "modes": ["full", "face_voice"],
       "status": "runnable",
       "expect": "陌生人通用欢迎 GREET",
       "observations": [
@@ -1008,6 +1012,7 @@
       "suite": "v1_new",
       "sop": "D24 END_SESSION",
       "video": "D24.mkv",
+      "modes": ["full", "face_voice"],
       "status": "runnable",
       "expect": "交互中人离开则停播结束",
       "observations": [
@@ -1061,6 +1066,7 @@
       "suite": "supplement",
       "sop": "repair dual-intro",
       "video": "s-09d58ed9014e-raw.mkv",
+      "modes": ["full", "face_voice"],
       "status": "runnable",
       "expect": "同 supp-75 行为契约（两次介绍；二次先打断再答；非主体不答）",
       "observations": [
@@ -1082,6 +1088,7 @@
       "suite": "supplement",
       "sop": "repair subject-only",
       "video": "s-279dc9bd087b-raw.mkv",
+      "modes": ["full", "face_voice"],
       "status": "runnable",
       "expect": "正常答介绍魔法有言，不被旁人杂音打断",
       "observations": [

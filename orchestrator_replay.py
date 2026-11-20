@@ -1697,6 +1697,11 @@ class OrchestratorReplayClient:
                             sample_offset: int = 0,
                             start_ctx: float = 0.0,
                             stop_ctx: float = 0.0) -> None:
+        # 服务端 drain 完会主动断开，而收尾循环可能还在按播放状态的变化
+        # 回报 —— 往已经关掉的连接上写会抛 ConnectionClosedError，把一次
+        # 已经判定通过的回放记成 exit 1（2026-11-20 supp-09 实测）。
+        if self.closed:
+            return
         await self.ws.send(json.dumps({
             "type": "playback", "response_id": rid, "phase": phase,
             "ctx_time": self.clock.now(), "seq": 0,
