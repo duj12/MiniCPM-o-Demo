@@ -226,7 +226,11 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
         logger.info("[%s] 感知模式: %s（来源 %s）",
                     sid, sess.perception_mode, _perception_source)
     # 采集端以模式为唯一依据：环境变量要开、模式里没有的，一律不装并告警。
-    from orchestrator.perception import producer_conflicts, uses_vision
+    from orchestrator.perception import (
+        describe_enabled,
+        producer_conflicts,
+        uses_vision,
+    )
     for conflict in producer_conflicts(
         sess.perception_mode,
         enable_face=bool(cfg.enable_face),
@@ -236,6 +240,10 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
         logger.warning("[%s] %s", sid, conflict)
     # 只有完整版才有视觉：别的模式不跑 Omni 视觉/描述（帧也不喂）。
     sess._omni_vision = bool(cfg.omni_vision) and uses_vision(sess.perception_mode)
+    # 描述同样要按模式收口：只挡下游的 Describe 不够 —— session 自己的
+    # 滚动循环 / 断句触发也会跑，face_voice 下它们只会空转并刷告警。
+    describe_on = describe_enabled(sess.perception_mode, cfg.omni_describe)
+    sess._desc_enabled = describe_on
     # 用户选择的 AEC 模式优先于 config 默认值
     if hello and hello.get("aec_mode"):
         sess.aec_mode = str(hello["aec_mode"])
@@ -353,8 +361,7 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
         #    这是**部署级**的决定：人设错了，模型会开始跟用户对话，而那段
         #    "回话"会被当作画面描述发给 Agent。web 前端传的永远是对话型
         #    prompt ⇒ 必须挡住并说出来，不能静默照用。
-        if (cfg.omni_describe and cfg.downstream_mode == "omni"
-                and uses_vision(sess.perception_mode)):
+        if describe_on and cfg.downstream_mode == "omni":
             from orchestrator.omni.describe import (
                 DESC_ONLY_DESCRIBE_SYSTEM_PROMPT, DESCRIBE_SYSTEM_PROMPT)
             # 优先级：显式覆盖 > desc-only（文本只说两行）> 8 键契约。
@@ -430,7 +437,7 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
         ic_on = bool(cfg.interaction_enabled) if ic_on is None else bool(ic_on)
         want_ic = ic_on and mode != "echo"
 
-        if not want_ic and cfg.omni_describe:
+        if not want_ic and describe_on:
             # ⚠️ 描述模式**依赖 IC** 提供两个触发点：全量描述挂 IC 的 GREET、
             #    增量滚动由 session 在 GREET 之后接管。没有 IC ⇒ 一个都不会
             #    发生：omni 被设成"描述助手"（不对话）却没人让它描述 ——
@@ -490,7 +497,7 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
                 ic_mode=ic_mode,
                 on_output=sess.execute_action,
                 agent_mcp_servers=cfg.agent_mcp_servers,
-                omni_describe=cfg.omni_describe,
+                omni_describe=describe_on,
                 omni_state=cfg.omni_state_head,
                 state_conf_in_text=cfg.omni_state_conf_in_text,
                 state_slots=cfg.omni_state_slots,
@@ -511,7 +518,7 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
                 sess.interaction = ic_ds
                 logger.info("[%s] IC + Agent 已接管（mode=%s ic=%s agent=%s）",
                             sid, ic_mode, ic_target, agent_target)
-                if cfg.omni_describe:
+                if describe_on:
                     logger.info(
                         "[%s] VLM 描述已开："
                         "起点全量挂 IC 的 GREET（只发一次作背景），"
@@ -525,7 +532,7 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
                 logger.warning(
                     "[%s] InteractionCore 不可用（%s：%s）"
                     "—— 降级为 OmniLLM 回复", sid, ic_target, ic_ds.ic.error)
-                if cfg.omni_describe:
+                if describe_on:
                     # ⚠️⚠️ 这条必须刺眼。描述模式下 omni 的人设已经是"描述
                     #   助手"（不对话），而 IC 没了 ⇒ **没有任何东西会派
                     #   全量描述**（GREET 来自 IC），降级到的
@@ -917,6 +924,22 @@ async def handle_client(ws, cfg: Settings) -> None:
         # drain 靠它们收尾部输出。这里不动它们。
 
 
+def _decode_video_frame(sess: OrchestratorSession, msg_type: str,
+                        msg: dict) -> Optional[bytes]:
+    """按感知模式过滤并解码一帧；该丢就记一次统计并返回 None。
+
+    ``video_face`` / ``video_omni`` 的闸与计数完全一样，抽在一处，
+    避免改了一条漏另一条。
+    """
+    from orchestrator.perception import wants_video_message
+    import base64
+    if not wants_video_message(sess.perception_mode, msg_type):
+        sess.stats["video_dropped_by_mode"] = (
+            sess.stats.get("video_dropped_by_mode", 0) + 1)
+        return None
+    return base64.b64decode(msg.get("frame_base64", ""))
+
+
 async def dispatch(sess: OrchestratorSession, msg: dict) -> None:
     """按消息类型分发。"""
     t = msg.get("type")
@@ -938,26 +961,18 @@ async def dispatch(sess: OrchestratorSession, msg: dict) -> None:
                             int(msg.get("epoch") or 0),
                             ref=ref, pcm8=pcm8)
     elif t == "video_face":
-        from orchestrator.perception import wants_video_message
-        if not wants_video_message(sess.perception_mode, t):
-            sess.stats["video_dropped_by_mode"] = (
-                sess.stats.get("video_dropped_by_mode", 0) + 1)
+        raw = _decode_video_frame(sess, t, msg)
+        if raw is None:
             return
-        import base64
-        raw = base64.b64decode(msg.get("frame_base64", ""))
         # ctx_time/epoch：帧的**精确**时刻。视频跑 25fps 而音频块只有 10fps，
         # 光靠 clock.now() 会让连续几帧拿到同一时刻（见 _frame_time_ms）。
         await sess.on_video_face(raw, msg.get("t_ms", 0),
                                  float(msg.get("ctx_time") or 0.0),
                                  int(msg.get("epoch") or 0))
     elif t == "video_omni":
-        from orchestrator.perception import wants_video_message
-        if not wants_video_message(sess.perception_mode, t):
-            sess.stats["video_dropped_by_mode"] = (
-                sess.stats.get("video_dropped_by_mode", 0) + 1)
+        raw = _decode_video_frame(sess, t, msg)
+        if raw is None:
             return
-        import base64
-        raw = base64.b64decode(msg.get("frame_base64", ""))
         await sess.on_video_omni(raw, msg.get("t_ms", 0))
     elif t == "playback":
         # ⚠️ `sample_offset` 必须传下去 —— 它是前端报的「**实际播出**了

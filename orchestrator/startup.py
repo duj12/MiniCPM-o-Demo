@@ -17,11 +17,12 @@ from typing import Callable, Mapping
 _DISABLED_VALUES = ("0", "false", "off", "no")
 
 def _default_decision_base_url() -> str:
-    """与 IC 的 DecisionClient 用同一个默认值，别在这里另抄一份。"""
-    try:
-        from interaction.decision_client import DEFAULT_BASE_URL
-    except ImportError:
-        return "http://192.168.89.101:8094"
+    """与 IC 的 DecisionClient 用同一个默认值，别在这里另抄一份。
+
+    只有这一份默认值：导入失败就让错误暴露，不再悄悄退回另一个硬编码
+    地址（那会让两台服务指向不同地方而无人察觉）。
+    """
+    from interaction.decision_client import DEFAULT_BASE_URL
     return DEFAULT_BASE_URL
 
 

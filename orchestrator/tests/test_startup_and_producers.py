@@ -5,6 +5,7 @@ import urllib.error
 import pytest
 
 from orchestrator.perception import (
+    describe_enabled,
     producer_conflicts,
     uses_face,
     uses_vision,
@@ -78,6 +79,14 @@ def test_mode_decides_producers():
     assert wants_video_message("face_voice", "video_face") is True
     assert wants_video_message("face_voice", "video_omni") is False
     assert wants_video_message("full", "video_omni") is True
+
+
+def test_description_is_gated_by_vision_mode():
+    """face_voice / voice_only 即使环境开关开着也不跑 Omni 描述。"""
+    assert describe_enabled("full", True) is True
+    assert describe_enabled("face_voice", True) is False
+    assert describe_enabled("voice_only", True) is False
+    assert describe_enabled("full", False) is False
 
 
 def test_env_producers_conflicting_with_the_mode_are_reported():

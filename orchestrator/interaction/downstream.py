@@ -234,7 +234,6 @@ class InteractionDownstream:
         self._agent_target = agent_url
         self._agent_mcp_servers = agent_mcp_servers
         from .inprocess import InProcessICClient
-        self._perception_mode = perception_mode
         self.ic = InProcessICClient(
             session_id,
             on_agent_event=lambda event: self._events.put(("action", event)),

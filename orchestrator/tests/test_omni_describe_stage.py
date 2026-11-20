@@ -69,6 +69,21 @@ def test_greet_entry_and_reentry_trigger_full_description(downstream):
     assert [act.stage for act in d._dispatch(greet) if isinstance(act, Describe)] == ["full"]
 
 
+def test_no_description_action_when_the_mode_gate_turned_it_off():
+    """main 在 face_voice / voice_only 下传 omni_describe=False：GREET 不派描述。"""
+    d = InteractionDownstream("inprocess", "127.0.0.1:1", session_id="no-desc",
+                              omni_describe=False)
+    assert d.ic.connect(), d.ic.error
+    try:
+        greet = SimpleNamespace(type=SimpleNamespace(value="GREET"), sop="15",
+                                text="您好", transcript=None)
+        assert [act for act in d._dispatch(greet)
+                if isinstance(act, Describe)] == []
+    finally:
+        d.agent.close()
+        d.ic.close()
+
+
 def test_description_callback_maps_to_vision_then_answer_without_changing_transcript(downstream):
     d = downstream
     d._feed(OmniDescription(t=0, stage="full", text=_STATE_FULL))
