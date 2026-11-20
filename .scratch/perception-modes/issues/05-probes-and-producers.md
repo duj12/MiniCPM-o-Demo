@@ -26,4 +26,4 @@ Blocked by: 01
 - 纯语音不装人脸 worker，`video_face` / `video_omni` 在 base64 解码前丢弃（`video_dropped_by_mode` 计数）；人脸+语音与纯语音都不喂 Omni 帧、不换描述人设。
 - 环境变量与模式冲突（`ORCH_ENABLE_FACE`、`ORCH_OMNI_VISION`、`ORCH_OMNI_DESCRIBE`）逐条告警，以模式为准。
 - 单测：`orchestrator/tests/test_startup_and_producers.py` 8 条（关闭探针报错、不可达/5xx 报错、4xx 放行、模式→人脸/视觉/视频消息、冲突告警）。orchestrator 相关 31 条通过。
-- 提交：`66ded2f`。
+- 提交：`66ded2f`；`beb33e7` 修正 StartLux 默认地址 —— 启动检查复用 `interaction.decision_client.DEFAULT_BASE_URL`（`http://192.168.89.101:8094`），不再另抄一份 `127.0.0.1:8000` 的错误默认值。
