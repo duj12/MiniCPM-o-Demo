@@ -13,11 +13,11 @@ The shared pass checklist for clips that share the same「预期结果」wording
 _Avoid_: 按问题描述分套验收
 
 **非主体语音**:
-Speech that should not trigger ANSWER or a hard barge for the current interactive face. Covers off-screen voices, bystander talk, and other noise called out in demos.
+Speech that should not trigger ANSWER or a hard barge for the current interactive face. Covers off-screen voices, bystander talk, and other noise called out in demos. Only detectable where the mode has a face; 纯语音 cannot guarantee it.
 _Avoid_: 画面外人声, 旁人打断, 杂音 (as separate policy kinds)
 
 **主体语音**:
-Speech attributed to the current interactive face, via open mouth now or mouth-backed for this transcript content key.
+Speech attributed to the current interactive face, via open mouth now or mouth-backed for this transcript content key. In 纯语音 there is no face, so speech counts as the subject by default and `expects_reply` decides whether to answer.
 _Avoid_: 在场的人说的都算, 有 ASR 就有主体
 
 **Clip**:
@@ -27,6 +27,10 @@ _Avoid_: case, sample, demo row (when meaning the runnable unit)
 **Suite**:
 One of `v2`, `v1_new`, or `supplement` under `test_data/tdd/cases.json`.
 _Avoid_: version, batch, SOP group (when meaning the TDD partition)
+
+**感知模式**:
+The deployment's declared perception configuration, fixed for the whole session. One of three: 完整版 (VLM + 人脸 + 语音), 人脸+语音, 纯语音. It decides which interaction strategies take part in a decision; it is not the interaction phase and not the TDD suite. 唇动属于人脸信息，不单独成档。
+_Avoid_: 版本, 模式 (bare), v2 / v1_new (when meaning deployment), 降级模式
 
 **Observation**:
 A single machine-checkable pass condition for a Clip (events and/or pause/resume log evidence).
