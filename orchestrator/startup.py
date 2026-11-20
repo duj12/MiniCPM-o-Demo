@@ -16,8 +16,13 @@ from typing import Callable, Mapping
 #: 空字符串等同未设置（与 ``InProcessICClient.connect`` 的读法一致）。
 _DISABLED_VALUES = ("0", "false", "off", "no")
 
-#: StartLux 的默认地址（与 interaction.decision_client 保持一致）。
-DEFAULT_DECISION_BASE_URL = "http://127.0.0.1:8000"
+def _default_decision_base_url() -> str:
+    """与 IC 的 DecisionClient 用同一个默认值，别在这里另抄一份。"""
+    try:
+        from interaction.decision_client import DEFAULT_BASE_URL
+    except ImportError:
+        return "http://192.168.89.101:8094"
+    return DEFAULT_BASE_URL
 
 
 class StartupError(RuntimeError):
@@ -40,7 +45,7 @@ def require_decision_probe(environ: Mapping[str, str] | None = None) -> None:
 
 def decision_base_url(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
-    return (env.get("DECISION_BASE_URL") or DEFAULT_DECISION_BASE_URL).rstrip("/")
+    return (env.get("DECISION_BASE_URL") or _default_decision_base_url()).rstrip("/")
 
 
 def check_decision_service(
