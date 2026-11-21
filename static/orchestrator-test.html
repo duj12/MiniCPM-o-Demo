@@ -145,6 +145,17 @@
         </select>
       </label>
       <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
+        <!-- ⚠️ 上面那个只是**选请求/画面比例**，对 AGV 那台不起作用：实测
+             它的驱动是「先把真实场景横向拉宽 ~1.75 倍画进内部画布，再按
+             请求比例裁剪」，所以无论请求什么比例，内容仍是拉宽的（真圆
+             → 54×32 的横椭圆）。唯一有效的办法是按**实测倍率横向压回去**。
+             会话中拖动立即生效（只改输出宽度，源尺寸/人脸坐标不变）。 -->
+        <span>横向压缩</span>
+        <input type="range" id="camSqueeze" min="1" max="2" step="0.05" value="1"
+               style="width:150px">
+        <span id="camSqueezeVal" style="min-width:52px">关闭</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
         <!-- ⚠️ 默认**关**：检不到脸 ≠ 角度反了。AGV 实测过人就在镜头前
              大特写，人脸检出率 0，这条启发式把本来就是正的画面翻 180°，
              还写进 localStorage 让之后每场都倒着。只有**确认相机装反**的
@@ -1167,13 +1178,66 @@ function selectedCamFix() {
 function initCamFix() {
   const el = $('camFix');
   if (!el) return;
-  try {
-    const saved = localStorage.getItem(CAM_FIX_KEY);
-    if (saved && CAM_FIX_SIZES[saved]) el.value = saved;
-  } catch (e) { /* ignore */ }
+  let saved = null;
+  try { saved = localStorage.getItem(CAM_FIX_KEY); } catch (e) { /* ignore */ }
+  if (saved && CAM_FIX_SIZES[saved]) el.value = saved;
+  // AGV 实测（2026-11-21）：4:3 请求 + 横向压缩 ×1.75 出来 366×480，比例正；
+  // 只有 Android（那台 AGV 大屏）才改默认，笔记本摄像头保持不修正。
+  else if (isAndroid()) el.value = '4:3';
   el.addEventListener('change', () => {
     try { localStorage.setItem(CAM_FIX_KEY, el.value); } catch (e) {}
     if (running) log('e', '画面修正已改 —— **下次开始会话才生效**（尺寸会话内锁死）');
+  });
+}
+
+/* ---------- 横向压缩倍率（真正修形变的那一条） ----------
+ *
+ *  2026-11-21 实测（106 AGV `dev_8cih39vf-alsa`）：拿手机背面两颗**物理上
+ *  的正圆**镜头当尺子，四种请求全量出 1.70~1.78 的横椭圆 —— 4:3 请求
+ *  1.70、16:9 请求 1.78、竖屏 3:4 请求也一样。倍数**不随请求比例变**，
+ *  说明驱动是「先把场景横向拉宽 ~1.75 倍画进内部画布，再按请求比例裁剪」。
+ *  所以上面那个比例选择器改的只是**显示框**，框里的内容照样是扁的。
+ *  真正能修的是这一条：把源按倍率横向压回去，输出 = (源宽/倍率) × 源高。
+ */
+const CAM_SQUEEZE_KEY = 'orch_cam_squeeze';
+
+function selectedCamSqueeze() {
+  const el = $('camSqueeze');
+  const v = el ? parseFloat(el.value) : 1;
+  if (!isFinite(v) || v < 1) return 1;
+  return Math.min(2, v);
+}
+
+/** 会话中拖滑块立即生效：只改输出宽度，源尺寸与旋转都不动
+ *  （服务端只认首帧的 src_w/src_h，人脸框坐标系不受影响）。 */
+function recomputeLockedOut() {
+  const L = _lockedFrame;
+  if (!L) return;
+  const k = selectedCamSqueeze();
+  L.squeeze = k;
+  L.outW = Math.max(2, Math.round(L.baseW / k));
+  L.outH = L.baseH;
+  applyStageAspect();
+}
+
+function initCamSqueeze() {
+  const el = $('camSqueeze');
+  if (!el) return;
+  let saved = NaN;
+  try { saved = parseFloat(localStorage.getItem(CAM_SQUEEZE_KEY)); } catch (e) { /* ignore */ }
+  if (isFinite(saved) && saved >= 1 && saved <= 2) el.value = String(saved);
+  // AGV 上实测 1.75 最正（真圆镜头量出来 1.70~1.78）；笔记本摄像头不能压。
+  else if (isAndroid()) el.value = '1.75';
+  const show = () => {
+    const lab = $('camSqueezeVal');
+    const k = selectedCamSqueeze();
+    if (lab) lab.textContent = k <= 1.001 ? '关闭' : `×${k.toFixed(2)}`;
+  };
+  show();
+  el.addEventListener('input', () => {
+    show();
+    try { localStorage.setItem(CAM_SQUEEZE_KEY, el.value); } catch (e) {}
+    recomputeLockedOut();
   });
 }
 
@@ -1286,8 +1350,9 @@ function initCamAutoRot() {
 function syncPreviewMode(rot) {
   const v = $('cam'), img = $('camview');
   if (!v || !img) return;
-  // 画面修正时也要看"真正发出去的那张" —— 用户要照它判断比例对不对
-  const rotated = (rot % 360) !== 0 || selectedCamFix() !== 'off';
+  // 画面修正/横向压缩时也要看"真正发出去的那张" —— 用户要照它判断比例对不对
+  const rotated = (rot % 360) !== 0 || selectedCamFix() !== 'off'
+                  || selectedCamSqueeze() > 1.001;
   img.style.display = rotated ? 'block' : 'none';
   v.style.position = rotated ? 'absolute' : '';
   v.style.inset = rotated ? '0' : '';
@@ -1303,7 +1368,8 @@ function applyStageAspect() {
   const stage = $('stage');
   if (!stage) return;
   const L = _lockedFrame;
-  if (!L || ((L.rot % 360) === 0 && (L.fix || 'off') === 'off')) {
+  if (!L || ((L.rot % 360) === 0 && (L.fix || 'off') === 'off'
+             && (L.squeeze || 1) <= 1.001)) {
     stage.style.maxWidth = '';
     stage.style.margin = '';
     return;
@@ -1622,18 +1688,20 @@ async function startCapture() {
       const fix = selectedCamFix();
       const ls = fix !== 'off' ? fix : null;
       _lockedFrame = {
-        srcW: vw, srcH: vh, rot: rot, fix: fix,
-        // 画面修正：**直接按真实比例输出**（源被非等比缩放到这个画布，
-        // 正好抵消驱动那次重采样）；不修正则保持源比例
-        outW: ls ? CAM_FIX_SIZES[ls][0] : Math.max(2, Math.round(rw * s)),
-        outH: ls ? CAM_FIX_SIZES[ls][1] : Math.max(2, Math.round(rh * s)),
+        srcW: vw, srcH: vh, rot: rot, fix: fix, squeeze: 1,
+        // baseW/baseH = 压缩**前**的绘制尺寸；实际输出由 recomputeLockedOut()
+        // 按「横向压缩」倍率算出（outW = baseW / 倍率）
+        baseW: ls ? CAM_FIX_SIZES[ls][0] : Math.max(2, Math.round(rw * s)),
+        baseH: ls ? CAM_FIX_SIZES[ls][1] : Math.max(2, Math.round(rh * s)),
+        outW: 0, outH: 0,
       };
+      recomputeLockedOut();
       syncPreviewMode(rot);
-      applyStageAspect();
+      const _k = _lockedFrame.squeeze;
       log('k', `抓帧锁定：源 ${vw}×${vh}，旋转 ${rot}°，`
              + `输出 ${_lockedFrame.outW}×${_lockedFrame.outH}`
-             + (ls ? `（画面修正 ${ls}：源按 ${ls} 重采样）`
-                   : `（源比例 ${(rw / rh).toFixed(3)}，不修正）`));
+             + (ls ? `（画面修正 ${ls}` : `（源比例 ${(rw / rh).toFixed(3)}`)
+             + (_k > 1.001 ? `，横向压缩 ×${_k.toFixed(2)}）` : '，未压缩）'));
       if (rot !== 0) {
         log('m', '旋转在**抓帧画布**上完成 —— 发给人脸/Omni/录制的就是'
                + '画面上看到的这张，所以人脸框不会错位');
@@ -1820,7 +1888,8 @@ async function startCapture() {
           // ⚠️ 预览限速 5fps：给 <img> 换 src 会触发 JPEG 解码 + 纹理
           //    上传，都占主线程；算法要的是"送出去的那张"，预览够看即可。
           if (_lockedFrame && ((_lockedFrame.rot % 360) !== 0
-                               || _lockedFrame.fix !== 'off')) {
+                               || _lockedFrame.fix !== 'off'
+                               || (_lockedFrame.squeeze || 1) > 1.001)) {
             const nowMs = Date.now();
             if (nowMs - (startVideoCapture._previewAt || 0) >= 200) {
               startVideoCapture._previewAt = nowMs;
@@ -2888,6 +2957,7 @@ initAudioSource();
 initCamRotate();
 initCamAspect();
 initCamFix();
+initCamSqueeze();
 initCamAutoRot();
 window.addEventListener('resize', () => { applyStageAspect(); });
 log('k', `就绪。当前回声消除模式：${selectedAecMode()}`
