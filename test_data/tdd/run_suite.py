@@ -9,7 +9,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +23,7 @@ OUT = Path(os.environ.get("ORCH_TDD_OUT", "/tmp/sop_tdd_v2"))
 
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "test_data" / "tdd"))
-from orchestrator.config import PERCEPTION_MODES  # noqa: E402
+from orchestrator.perception import PERCEPTION_MODES  # noqa: E402
 from score import blocked_cases, load_cases, runnable_cases, score_paths  # noqa: E402
 
 
@@ -58,6 +60,38 @@ def run_id(case: dict, mode: str) -> str:
     return cid if mode == DEFAULT_MODE else f"{cid}__{mode}"
 
 
+#: 外部请求欢迎走编排服务的 HTTP 接口；本地/影子服务是明文。
+GREET_SCHEME = os.environ.get("ORCH_REPLAY_HTTP_SCHEME", "http")
+
+
+def greet_enabled(case: dict, mode: str) -> bool:
+    """这条用例要不要在回放期间请求一次外部欢迎。
+
+    只有纯语音需要：完整版/人脸+语音会自动欢迎，接口对它们返回 409。
+    用例用 ``"greet": {"display_name": ...}`` 声明；没有就不请求。
+    """
+    return mode == "voice_only" and bool(case.get("greet"))
+
+
+def _greet_poller(case: dict, stop: threading.Event) -> None:
+    """会话一就绪就请求欢迎；accepted 之后停，忙时由 IC 排队。"""
+    body = json.dumps(case.get("greet") or {}, ensure_ascii=False).encode()
+    url = f"{GREET_SCHEME}://127.0.0.1:{PORT}/v1/ic/greet"
+    deadline = time.monotonic() + 30
+    while not stop.is_set() and time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                status = json.loads(resp.read().decode() or "{}").get("status")
+            if status == "accepted":
+                return
+        except Exception:  # noqa: BLE001 —— 会话还没就绪 / 暂时不可达，继续等
+            pass
+        time.sleep(0.5)
+
+
 def replay(clip: dict, mode: str = DEFAULT_MODE) -> tuple[Path, Path, int]:
     rid = run_id(clip, mode)
     events = OUT / f"{rid}.events.jsonl"
@@ -78,6 +112,12 @@ def replay(clip: dict, mode: str = DEFAULT_MODE) -> tuple[Path, Path, int]:
     # "SSL: WRONG_VERSION_NUMBER"。设 ORCH_REPLAY_WS=1 走 ws://。
     if os.environ.get("ORCH_REPLAY_WS", "").strip().lower() in ("1", "true", "yes", "on"):
         cmd.append("--ws")
+    stop = threading.Event()
+    greeter = None
+    if greet_enabled(clip, mode):
+        greeter = threading.Thread(
+            target=_greet_poller, args=(clip, stop), daemon=True)
+        greeter.start()
     t0 = time.monotonic()
     try:
         with rlog.open("w", encoding="utf-8") as fo:
@@ -87,6 +127,8 @@ def replay(clip: dict, mode: str = DEFAULT_MODE) -> tuple[Path, Path, int]:
         code = proc.returncode
     except subprocess.TimeoutExpired:
         code = 124
+    finally:
+        stop.set()
     log(
         f"REPLAY {rid} exit={code} wall={time.monotonic() - t0:.0f}s "
         f"bytes={events.stat().st_size if events.is_file() else 0}"

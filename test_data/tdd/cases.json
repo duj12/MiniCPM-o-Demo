@@ -903,7 +903,8 @@
       "suite": "v1_new",
       "sop": "D15 GENERIC_GREETING",
       "video": "D15.mkv",
-      "modes": ["full", "face_voice"],
+      "modes": ["full", "face_voice", "voice_only"],
+      "greet": {"display_name": "小王"},
       "status": "runnable",
       "expect": "陌生人通用欢迎 GREET",
       "observations": [
