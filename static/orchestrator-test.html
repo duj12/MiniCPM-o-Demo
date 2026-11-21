@@ -124,9 +124,24 @@
              重采样**成 16:9 —— 录下来纵向压扁，人脸检测也检不出来。
              选「跟随设备」则不约束宽高，由浏览器挑最接近原生的模式。 -->
         <select id="camAspect">
-          <option value="device">设备默认（请求 1280×720）</option>
-          <option value="square">1:1 方形（请求 1280×1280）</option>
+          <option value="device">设备默认（请求 640×360）</option>
+          <option value="square">1:1 方形（请求 640×640）</option>
           <option value="native">跟随设备（不约束宽高）</option>
+        </select>
+      </label>
+      <label style="display:block;margin-bottom:8px">
+        画面修正（驱动把画面拉变形时用）：
+        <!-- ⚠️ 有些设备（AGV 上的外接相机）**驱动会把采集到的画面非等比
+             重采样到请求的宽高**：请求什么比例，存下来就是什么比例，人像
+             却被横向拉宽/纵向压扁。这里指定**真实**的画面比例：请求按它
+             要尺寸、抓帧画布也按它输出（源被重采样回正常比例）。选「不
+             修正」= 完全相信驱动报告的宽高比。 -->
+        <select id="camFix">
+          <option value="off">不修正（相信驱动）</option>
+          <option value="3:4">竖向 3:4（480×640）</option>
+          <option value="9:16">竖向 9:16（360×640）</option>
+          <option value="4:3">横向 4:3（640×480）</option>
+          <option value="16:9">横向 16:9（640×360）</option>
         </select>
       </label>
       <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
@@ -1125,6 +1140,43 @@ function selectedCamAspect() {
   return (v === 'square' || v === 'native') ? v : 'device';
 }
 
+/* ---------- 画面修正（驱动变形时用） ----------
+ *
+ *  某些相机驱动/HAL 会**把画面非等比重采样到请求的宽高**：请求 16:9 就
+ *  得到纵向压扁的人像，请求 1:1 就得到横向拉宽的人像 —— 录下来的比例
+ *  永远等于请求的比例，跟真实场景无关。此时只能在**请求尺寸**和**画布
+ *  输出**上同时改用真实比例，让驱动的那次重采样正好抵消。
+ */
+const CAM_FIX_KEY = 'orch_cam_fix';
+// 长边统一压到 640：1280×1280 那档实测只有 5.4fps，编码把主线程占满，
+// AlsaServer 收包被饿死（41.5s 墙钟只跑出 20.3s 音频）。640 长边既能
+// 保住 25fps，也够人脸服务用。
+const CAM_FIX_SIZES = {
+  '3:4': [480, 640],
+  '9:16': [360, 640],
+  '4:3': [640, 480],
+  '16:9': [640, 360],
+};
+
+function selectedCamFix() {
+  const el = $('camFix');
+  const v = el ? el.value : 'off';
+  return CAM_FIX_SIZES[v] ? v : 'off';
+}
+
+function initCamFix() {
+  const el = $('camFix');
+  if (!el) return;
+  try {
+    const saved = localStorage.getItem(CAM_FIX_KEY);
+    if (saved && CAM_FIX_SIZES[saved]) el.value = saved;
+  } catch (e) { /* ignore */ }
+  el.addEventListener('change', () => {
+    try { localStorage.setItem(CAM_FIX_KEY, el.value); } catch (e) {}
+    if (running) log('e', '画面修正已改 —— **下次开始会话才生效**（尺寸会话内锁死）');
+  });
+}
+
 /** 摄像头 getConstraints。
  *
  *  AGV 实测（2026-11-21，`s-909a075a7a2e`）：那台设备的传感器是 **1:1**，
@@ -1137,16 +1189,22 @@ function selectedCamAspect() {
  */
 function camVideoConstraints() {
   const base = { facingMode: 'user' };
+  // 画面修正优先级最高：它指定的是**真实**画面比例，请求尺寸必须跟着它
+  const fix = selectedCamFix();
+  if (fix !== 'off') {
+    const [w, h] = CAM_FIX_SIZES[fix];
+    return Object.assign(base, { width: { ideal: w }, height: { ideal: h } });
+  }
   const a = selectedCamAspect();
   if (a === 'native') return base;
   if (a === 'square') {
     return Object.assign(base, {
-      width: { ideal: 1280 }, height: { ideal: 1280 },
+      width: { ideal: 640 }, height: { ideal: 640 },
       aspectRatio: { ideal: 1 },
     });
   }
   return Object.assign(base, {
-    width: { ideal: 1280 }, height: { ideal: 720 },
+    width: { ideal: 640 }, height: { ideal: 360 },
   });
 }
 
@@ -1228,7 +1286,8 @@ function initCamAutoRot() {
 function syncPreviewMode(rot) {
   const v = $('cam'), img = $('camview');
   if (!v || !img) return;
-  const rotated = (rot % 360) !== 0;
+  // 画面修正时也要看"真正发出去的那张" —— 用户要照它判断比例对不对
+  const rotated = (rot % 360) !== 0 || selectedCamFix() !== 'off';
   img.style.display = rotated ? 'block' : 'none';
   v.style.position = rotated ? 'absolute' : '';
   v.style.inset = rotated ? '0' : '';
@@ -1244,7 +1303,7 @@ function applyStageAspect() {
   const stage = $('stage');
   if (!stage) return;
   const L = _lockedFrame;
-  if (!L || (L.rot % 360) === 0) {
+  if (!L || ((L.rot % 360) === 0 && (L.fix || 'off') === 'off')) {
     stage.style.maxWidth = '';
     stage.style.margin = '';
     return;
@@ -1560,15 +1619,21 @@ async function startCapture() {
       const swap = (rot % 180) !== 0;
       const rw = swap ? vh : vw, rh = swap ? vw : vh;
       const s = Math.min(1, maxW / rw, maxH / rh);
+      const fix = selectedCamFix();
+      const ls = fix !== 'off' ? fix : null;
       _lockedFrame = {
-        srcW: vw, srcH: vh, rot: rot,
-        outW: Math.max(2, Math.round(rw * s)),
-        outH: Math.max(2, Math.round(rh * s)),
+        srcW: vw, srcH: vh, rot: rot, fix: fix,
+        // 画面修正：**直接按真实比例输出**（源被非等比缩放到这个画布，
+        // 正好抵消驱动那次重采样）；不修正则保持源比例
+        outW: ls ? CAM_FIX_SIZES[ls][0] : Math.max(2, Math.round(rw * s)),
+        outH: ls ? CAM_FIX_SIZES[ls][1] : Math.max(2, Math.round(rh * s)),
       };
       syncPreviewMode(rot);
       applyStageAspect();
       log('k', `抓帧锁定：源 ${vw}×${vh}，旋转 ${rot}°，`
-             + `输出 ${_lockedFrame.outW}×${_lockedFrame.outH}`);
+             + `输出 ${_lockedFrame.outW}×${_lockedFrame.outH}`
+             + (ls ? `（画面修正 ${ls}：源按 ${ls} 重采样）`
+                   : `（源比例 ${(rw / rh).toFixed(3)}，不修正）`));
       if (rot !== 0) {
         log('m', '旋转在**抓帧画布**上完成 —— 发给人脸/Omni/录制的就是'
                + '画面上看到的这张，所以人脸框不会错位');
@@ -1702,18 +1767,14 @@ async function startCapture() {
   //    人脸侧的取舍：320×240 的检测分只有 0.70~0.77，过不了 IC 迎宾门禁；
   //    640×480 是 0.82~0.85。640×360 落在这两者之间 —— **上线前必须复测
   //    迎宾是否仍能到 HIGH**。若掉档，先抬 `VIDEO_MAX_DIM`，别去动音频侧。
-  // ⚠️ **只对 Android 大屏降分辨率**。Windows/笔记本走浏览器麦克风时保持
-  //    原来的 1280×720 q0.9 —— 那条路径从来没有主线程压力（实测 20.9fps），
-  //    不能因为修 Android 的问题把它的画质/人脸分拖下来。
   const ON_ANDROID = isAndroid();
-  // Android 用正方形上限（旋转后长边才是 640）；其它平台沿用原来的
-  // 1280×720 包围盒 —— 输出尺寸与改动前**完全一致**。
-  // 例外：选了「1:1 方形」采集时上限也放成方的，否则 1280×1280 的源会被
-  // 720 的上限压成 720×720 —— 不变形，但白丢一半像素（人脸分依赖它）。
-  const _SQ = selectedCamAspect() === 'square';
-  const VIDEO_BOX_W = ON_ANDROID ? 640 : 1280;
-  const VIDEO_BOX_H = ON_ANDROID ? 640 : (_SQ ? 1280 : 720);
-  const VIDEO_Q = ON_ANDROID ? 0.6 : 0.9;
+  // 长边**一律 640**（不再按平台分档）：1280 那档在 AGV 上只有 5.4fps，
+  // JPEG 编码把主线程占满 ⇒ 抓帧掉到 25fps 以下、AlsaServer 收包被饿死
+  // （`s-6120accee866`：41.5s 墙钟只跑出 20.3s 音频）。640 长边才是
+  // 「25fps + 音频不丢」的档位，也够人脸服务用（它按 640 缩放）。
+  const VIDEO_BOX_W = 640;
+  const VIDEO_BOX_H = 640;
+  const VIDEO_Q = ON_ANDROID ? 0.6 : 0.8;
   // ⚠️ **25fps 不能降**：人脸服务要 24fps 输入。主线程的负担改由
   //    「长边 640 + 编码移到浏览器后台线程」来消，而不是降帧率。
   const VIDEO_TICK_MS = 40;          // 25fps
@@ -1758,7 +1819,8 @@ async function startCapture() {
           // 非 0° 时预览**原样显示这一张**（与框所在的图逐像素一致）。
           // ⚠️ 预览限速 5fps：给 <img> 换 src 会触发 JPEG 解码 + 纹理
           //    上传，都占主线程；算法要的是"送出去的那张"，预览够看即可。
-          if (_lockedFrame && (_lockedFrame.rot % 360) !== 0) {
+          if (_lockedFrame && ((_lockedFrame.rot % 360) !== 0
+                               || _lockedFrame.fix !== 'off')) {
             const nowMs = Date.now();
             if (nowMs - (startVideoCapture._previewAt || 0) >= 200) {
               startVideoCapture._previewAt = nowMs;
@@ -2825,6 +2887,7 @@ initAdvParams();
 initAudioSource();
 initCamRotate();
 initCamAspect();
+initCamFix();
 initCamAutoRot();
 window.addEventListener('resize', () => { applyStageAspect(); });
 log('k', `就绪。当前回声消除模式：${selectedAecMode()}`
