@@ -17,11 +17,11 @@ def _args(argv):
     return orchestrator_replay.build_parser().parse_args(argv)
 
 
-def test_replay_and_suite_share_the_mode_list():
-    from orchestrator.config import PERCEPTION_MODES
-    assert run_suite.MODES == tuple(PERCEPTION_MODES)
-    assert _args(["--audio", "x.wav", "--perception-mode",
-                  PERCEPTION_MODES[-1]]).perception_mode == PERCEPTION_MODES[-1]
+def test_replay_accepts_every_declared_mode():
+    from orchestrator.perception import PERCEPTION_MODES
+    for mode in PERCEPTION_MODES:
+        assert _args(["--audio", "x.wav", "--perception-mode",
+                      mode]).perception_mode == mode
 
 
 def test_mode_argument_defaults_to_full():
@@ -49,6 +49,14 @@ def test_inputs_are_suppressed_by_mode():
     assert orchestrator_replay.frame_plan("full") == (True, True)
     assert orchestrator_replay.frame_plan("face_voice") == (True, False)
     assert orchestrator_replay.frame_plan("voice_only") == (False, False)
+
+
+def test_only_voice_only_cases_request_an_external_greet():
+    case = {"id": "x", "greet": {"display_name": "小王"}}
+    assert run_suite.greet_enabled(case, "voice_only") is True
+    assert run_suite.greet_enabled(case, "full") is False
+    assert run_suite.greet_enabled(case, "face_voice") is False
+    assert run_suite.greet_enabled({"id": "x"}, "voice_only") is False
 
 
 def test_cases_default_to_full():

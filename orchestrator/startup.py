@@ -22,6 +22,8 @@ def _default_decision_base_url() -> str:
     只有这一份默认值：导入失败就让错误暴露，不再悄悄退回另一个硬编码
     地址（那会让两台服务指向不同地方而无人察觉）。
     """
+    from orchestrator._vendor import ensure_vendor_on_path
+    ensure_vendor_on_path()
     from interaction.decision_client import DEFAULT_BASE_URL
     return DEFAULT_BASE_URL
 

@@ -5,20 +5,15 @@
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
 
-# 感知模式的定义只在 InteractionCore 的枚举里维护；这里按源码目录引用，
-# 不要求额外安装（与 ``orchestrator.interaction`` 同一套路径约定）。
-_VENDOR = Path(__file__).resolve().parents[1] / "vendor" / "interactioncore"
-if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
-    sys.path.insert(0, str(_VENDOR))
-
-from interaction.perception import PerceptionMode  # noqa: E402
+# 这里**不导入** InteractionCore：配置是叶子模块，导入它不应连带拉起整个
+# IC 运行时（policy / runtime / numpy…）。模式定义在
+# ``orchestrator.perception``，归一时按需延迟导入。
 
 # ---------------- 外部服务默认地址（阶段 0 实测确认） ---------------- #
 
@@ -416,17 +411,15 @@ class Settings:
         return s
 
 
-#: 三种模式的字符串值 —— 从枚举派生，新增模式不用再改这一行。
-PERCEPTION_MODES = tuple(mode.value for mode in PerceptionMode)
-
-
 def normalize_perception_mode(value: object) -> Optional[str]:
     """把外部写法归一成三种模式之一；不认识返回 ``None``。
 
-    别名归一只有一处（``PerceptionMode.try_parse``）。
+    别名归一只有一处（``PerceptionMode.try_parse``）。枚举按需导入，
+    模块加载阶段不碰 InteractionCore。
     """
     if value is None:
         return None
+    from orchestrator.perception import PerceptionMode
     parsed = PerceptionMode.try_parse(value)
     return parsed.value if parsed is not None else None
 

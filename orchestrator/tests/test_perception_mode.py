@@ -1,20 +1,38 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 from orchestrator.config import (
-    PERCEPTION_MODES,
-    PerceptionMode,
     Settings,
     normalize_perception_mode,
     perception_mode_from_hello,
     resolve_perception_mode,
 )
 from orchestrator.interaction.inprocess import InProcessICClient
+from orchestrator.perception import PERCEPTION_MODES
 from orchestrator.protocol import SessionReady, to_json
 
 
-def test_mode_list_derives_from_the_enum():
-    """新增模式只改枚举：编排侧的清单跟着走。"""
-    assert PERCEPTION_MODES == tuple(mode.value for mode in PerceptionMode)
+def test_every_declared_mode_works_end_to_end():
+    """清单里的每个模式都能被 hello 声明并归一 —— 不是自我复述定义式。"""
+    for mode in PERCEPTION_MODES:
+        assert normalize_perception_mode(mode) == mode
+        assert resolve_perception_mode(
+            "", {"caps": [f"perception_mode:{mode}"]}
+        ) == (mode, "caps")
+
+
+def test_config_import_does_not_pull_the_ic_runtime():
+    """配置是叶子模块：import 它不应连带加载 policy / runtime。"""
+    root = Path(__file__).resolve().parents[2]
+    code = ("import sys, orchestrator.config; "
+            "print(','.join(sorted(m for m in sys.modules "
+            "if m.startswith('interaction'))))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=root,
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == ""
 
 
 def test_normalize_accepts_aliases_and_rejects_unknown():

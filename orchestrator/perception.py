@@ -7,7 +7,17 @@ from __future__ import annotations
 
 # 模式定义只有枚举这一处；能力集合从 has_face / has_vision 派生，
 # 新增模式时不用再同步几个字面量元组。
-from orchestrator.config import PerceptionMode
+#
+# 直接从来源导入（不经过 orchestrator.config）：配置模块要保持轻量，
+# 这里才是有 IC 运行时依赖的一层。
+from orchestrator._vendor import ensure_vendor_on_path
+
+ensure_vendor_on_path()
+
+from interaction.perception import PerceptionMode  # noqa: E402
+
+#: 三种模式的字符串值 —— 唯一清单在这里，config / 回放 / 用例展开都来取。
+PERCEPTION_MODES = tuple(mode.value for mode in PerceptionMode)
 
 #: 需要人脸的模式。纯语音不初始化人脸、不跑人脸 worker。
 FACE_MODES = tuple(mode.value for mode in PerceptionMode if mode.has_face)
