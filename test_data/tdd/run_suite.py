@@ -73,12 +73,29 @@ def greet_enabled(case: dict, mode: str) -> bool:
     return mode == "voice_only" and bool(case.get("greet"))
 
 
+def _active_sessions() -> int | None:
+    """服务端当前登记的会话数；拿不到返回 None。"""
+    url = f"{GREET_SCHEME}://127.0.0.1:{PORT}/healthz"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            return int(json.loads(resp.read().decode()).get("active_sessions", 0))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _greet_poller(case: dict, stop: threading.Event) -> None:
-    """会话一就绪就请求欢迎；accepted 之后停，忙时由 IC 排队。"""
+    """本场成为唯一活跃会话后再请求欢迎；accepted 之后停，忙时由 IC 排队。
+
+    为什么要等「唯一」：接口不带 session_id 时走唯一活跃会话兜底，而上一场
+    收尾的会话可能还没摘掉 —— 抢在那一刻请求，欢迎会投给上一场，本场落空。
+    """
     body = json.dumps(case.get("greet") or {}, ensure_ascii=False).encode()
     url = f"{GREET_SCHEME}://127.0.0.1:{PORT}/v1/ic/greet"
     deadline = time.monotonic() + 30
     while not stop.is_set() and time.monotonic() < deadline:
+        if _active_sessions() != 1:
+            time.sleep(0.3)
+            continue
         try:
             req = urllib.request.Request(
                 url, data=body, method="POST",
