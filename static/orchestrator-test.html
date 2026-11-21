@@ -1843,6 +1843,14 @@ let alsaCalib = null, alsaCalibN = 0, alsaCalibDone = false;
 let alsaCtxAnchor = null;         // {ctx, wall}：AudioContext ↔ 墙钟 的锚点对
 let alsaSkewMs = 0;               // 设备与浏览器是**两台机器**时的时钟偏差
 let alsaDropLogged = false;
+// ALSA 长连的自愈状态：以前 ws 一断就永久哑了（视频照发、音频全无），
+// 页面只有"已断开"三个字，用户不知道要重载页面。
+let alsaWantOpen = false;         // 本次采集要求 ALSA 保持长连（重连的依据）
+let alsaCurrentUrl = '';
+let alsaReconnectTimer = null;
+let alsaReconnectN = 0;
+let alsaWatchdogTimer = null;
+let alsaLastFrameT = 0;           // 最近一帧到达的墙钟（看门狗判"断流"）
 
 function setAlsaStat(msg, color) {
   const el = $('alsaStat');
@@ -2145,6 +2153,7 @@ function alsaLogStats() {
       `AlsaServer ${dt.toFixed(1)}s：收帧 ${alsaFramesIn}`
       + ` 发送 ${alsaChunksWindow} 块（${rate.toFixed(1)}/s，正常 10/s）`
       + ` 丢帧 ${alsaSeqGaps} 滞后 ${alsaLastRxLag.toFixed(0)}ms`
+      + (alsaReconnectN ? ` 重连 ${alsaReconnectN} 次` : '')
       + (warn ? ' ⚠️ 音频没跑满实时 —— 先查视频编码是否还在抢主线程' : ''));
   alsaFramesIn = 0;
   alsaChunksWindow = 0;
@@ -2156,6 +2165,7 @@ function alsaOnBinary(buf) {
     log('e', 'AlsaServer 帧头解析失败 —— 丢弃该帧');
     return;
   }
+  alsaLastFrameT = Date.now();   // 看门狗：这一路还活着
   if (f.channels) alsaChans = f.channels;
   if (f.sampleRate) alsaRate = f.sampleRate;
 
@@ -2223,6 +2233,12 @@ function alsaOnText(text) {
       setAlsaStat(`录音中 —— ${alsaChans}ch @ ${alsaRate}Hz`);
     } else if (msg.event === 'recording_stopped') {
       setAlsaStat('录音已停止', '#fbbf24');
+      // 页面还在采集却被停了（设备侧缓冲/断线/别的客户端 stop）——
+      // 以前这里就永久哑着，视频照跑所以看着像"音频没了"
+      if (alsaWantOpen) {
+        log('m', 'AlsaServer 录音被停止 —— 0.5s 后自动重新开始');
+        setTimeout(() => { if (alsaWantOpen) alsaRequestStart(); }, 500);
+      }
     } else if (msg.event === 'error') {
       const d = msg.data || {};
       setAlsaStat(`错误 ${d.code}：${d.message || ''}`, '#fca5a5');
@@ -2231,9 +2247,117 @@ function alsaOnText(text) {
   }
 }
 
+/** 给 AlsaServer 发 start：首次连接、掉线重连、录音被停后都走这里。 */
+function alsaRequestStart() {
+  const ws = alsaWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({
+      id: Date.now(), cmd: 'start',
+      params: {
+        channels: 8, sampleRate: 16000, periodSize: 1024, periodCount: 8,
+        format: 0,
+        // 所有客户端断开就停 —— 免得页关了设备还在录
+        autoStopWhenAllClientsLeave: true,
+      },
+    }));
+  } catch (e) {
+    log('e', 'AlsaServer start 发送失败：' + e.message);
+  }
+}
+
+/** 断流处排空缓冲：半块拼上断点之后的字节 = 时间轴悄悄错位（AEC 跟着废）。 */
+function alsaClearPending() {
+  const had = alsaPending.length;
+  alsaPending = new Float32Array(0);
+  alsaPendingRef = new Float32Array(0);
+  alsaPendingP8 = new Uint8Array(0);
+  // 时间戳表也清掉：断流前后的设备时刻跨了未知间隔，留着会把
+  // alsaPush 的"跳变外推"带歪（宁可让前几帧退回原始戳）。
+  alsaTsMap = [];
+  alsaLastSeq = -1;
+  if (had) log('m', `AlsaServer 断流：丢弃未发完的 ${had} 采样`);
+}
+
+/** 排一次重连（带退避）。重复调用只排一次，避免 watchdog 连发。 */
+function alsaScheduleReconnect(why) {
+  if (!alsaWantOpen) return;
+  const ws = alsaWs;
+  if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
+    try { ws.close(); } catch (e) { /* ignore */ }
+  }
+  if (alsaReconnectTimer) return;
+  alsaReconnectN += 1;
+  // 1s → 2s → 4s → 8s 封顶：服务器重启时能立刻接上，真没数据时又不会刷屏
+  const delay = Math.min(8000, 1000 * Math.pow(2, Math.min(alsaReconnectN - 1, 3)));
+  setAlsaStat(`${why} —— ${(delay / 1000).toFixed(0)}s 后重连（第 ${alsaReconnectN} 次）`,
+              '#fca5a5');
+  log('e', `⚠️ AlsaServer ${why}；${(delay / 1000).toFixed(0)}s 后自动重连`
+         + `（第 ${alsaReconnectN} 次）`);
+  alsaReconnectTimer = setTimeout(() => {
+    alsaReconnectTimer = null;
+    if (!alsaWantOpen) return;
+    alsaOpenWs();
+  }, delay);
+}
+
+/** 建一条新的 ALSA WebSocket（onclose 自动排重连）。 */
+function alsaOpenWs() {
+  const url = alsaCurrentUrl || 'ws://127.0.0.1:38888';
+  setAlsaStat(alsaReconnectN ? `重连中…（第 ${alsaReconnectN} 次）` : '连接中…', '#fbbf24');
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    setAlsaStat('WebSocket 创建失败：' + e.message, '#fca5a5');
+    alsaScheduleReconnect('WebSocket 创建失败');
+    return;
+  }
+  alsaWs = ws;
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    setAlsaStat('已连接，请求开始录音…', '#fbbf24');
+    alsaLastFrameT = Date.now();
+    alsaRequestStart();
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') alsaOnText(ev.data);
+    else alsaOnBinary(ev.data);
+  };
+  ws.onerror = () => {
+    setAlsaStat('连接错误 —— 检查 AlsaServer 是否在跑、地址与端口', '#fca5a5');
+  };
+  ws.onclose = () => {
+    if (alsaWs === ws) alsaWs = null;
+    if (alsaWantOpen) alsaScheduleReconnect('WebSocket 已断开');
+    else setAlsaStat('已断开', '#fbbf24');
+  };
+}
+
+/** 2s 一拍：连接掉了 / 开着却 5s 没帧 —— 都当成"音频哑了"，重连自愈。 */
+function alsaStartWatchdog() {
+  if (alsaWatchdogTimer) clearInterval(alsaWatchdogTimer);
+  alsaWatchdogTimer = setInterval(() => {
+    if (!alsaWantOpen) return;
+    const ws = alsaWs;
+    if (!ws) { alsaScheduleReconnect('连接已断开'); return; }
+    if (ws.readyState === WebSocket.CONNECTING) return;
+    if (ws.readyState !== WebSocket.OPEN) { alsaScheduleReconnect('连接异常'); return; }
+    const silent = Date.now() - (alsaLastFrameT || 0);
+    if (silent > 5000) {
+      alsaScheduleReconnect(`已 ${(silent / 1000).toFixed(0)}s 没有音频帧`);
+    }
+  }, 2000);
+}
+
 function startAlsaSource() {
   const urlEl = $('alsaUrl');
   const url = (urlEl && urlEl.value.trim()) || 'ws://127.0.0.1:38888';
+  alsaCurrentUrl = url;
+  alsaWantOpen = true;
+  alsaReconnectN = 0;
+  if (alsaReconnectTimer) { clearTimeout(alsaReconnectTimer); alsaReconnectTimer = null; }
+  alsaLastFrameT = Date.now();
   alsaSamplesSeen = 0;
   alsaPending = new Float32Array(0);
   alsaPendingRef = new Float32Array(0);
@@ -2263,35 +2387,8 @@ function startAlsaSource() {
     log('m', `mic 用「${selectedAlsaChannel()}」模式；8 通道设备的 `
            + `AEC farend 仍固定取末两路 ch${ALSA_REF_CHS.join('/')}（回采）`);
   }
-  try {
-    alsaWs = new WebSocket(url);
-  } catch (e) {
-    setAlsaStat('WebSocket 创建失败：' + e.message, '#fca5a5');
-    return;
-  }
-  alsaWs.binaryType = 'arraybuffer';
-  alsaWs.onopen = () => {
-    setAlsaStat('已连接，请求开始录音…', '#fbbf24');
-    alsaWs.send(JSON.stringify({
-      id: Date.now(), cmd: 'start',
-      params: {
-        channels: 8, sampleRate: 16000, periodSize: 1024, periodCount: 8,
-        format: 0,
-        // 所有客户端断开就停 —— 免得页关了设备还在录
-        autoStopWhenAllClientsLeave: true,
-      },
-    }));
-  };
-  alsaWs.onmessage = (ev) => {
-    if (typeof ev.data === 'string') alsaOnText(ev.data);
-    else alsaOnBinary(ev.data);
-  };
-  alsaWs.onerror = () => {
-    setAlsaStat('连接错误 —— 检查 AlsaServer 是否在跑、地址与端口', '#fca5a5');
-  };
-  alsaWs.onclose = () => {
-    setAlsaStat('已断开', '#fbbf24');
-  };
+  alsaOpenWs();
+  alsaStartWatchdog();
 
   // 自检：3s 内一个 1600 采样块都没发出去 = 音频链路没通
   setTimeout(() => {
@@ -2306,6 +2403,11 @@ function startAlsaSource() {
 }
 
 function stopAlsaSource() {
+  // 先摘掉"想连着"的旗子：否则 ws.close 的 onclose 会排一次重连
+  alsaWantOpen = false;
+  if (alsaReconnectTimer) { clearTimeout(alsaReconnectTimer); alsaReconnectTimer = null; }
+  if (alsaWatchdogTimer) { clearInterval(alsaWatchdogTimer); alsaWatchdogTimer = null; }
+  alsaReconnectN = 0;
   const ws = alsaWs;
   alsaWs = null;
   if (ws) {
@@ -2316,8 +2418,13 @@ function stopAlsaSource() {
     } catch (e) { /* ignore */ }
     try { ws.close(); } catch (e) { /* ignore */ }
   }
+  // 停止时把三路待切缓冲**一起**清 —— 只清 mic 不清 ref 会留下长度对不上
+  // 的残块，下一次采集的头几秒 ref 会被整段丢弃（AEC 退化成无参考）
   alsaPending = new Float32Array(0);
+  alsaPendingRef = new Float32Array(0);
   alsaPendingP8 = new Uint8Array(0);
+  alsaTsMap = [];
+  alsaLastSeq = -1;
   setAlsaStat('已停止', '#888');
 }
 
