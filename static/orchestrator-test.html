@@ -1951,6 +1951,11 @@ const ALSA_CHUNK = 1600;
 //    延迟 D，D 一错回声就消不掉）。
 const ALSA_MIC_CHS = [2, 3, 4, 5];
 const ALSA_REF_CHS = [6, 7];
+// ⚠️ 实测（2026-11-21，106 AGV）：**ch7 恒为数字静音**（全部录制里都是
+//    ±1 LSB ≈ -92.8dBFS），只有 ch6 真有回采。两路直接平均 → farend 白低
+//    6dB，还掺进量化噪声。所以按本会话的**峰值**自动只取接了的那一路。
+let alsaRefPeak = [0, 0];   // 回采两路（ch n-2 / n-1）本会话峰值，int16 单位
+let alsaRefSel = null;      // 本会话实际采用的通道（绝对下标）；null=默认两路
 
 let alsaWs = null;
 let alsaChans = 8, alsaRate = 16000;
@@ -2092,9 +2097,48 @@ function alsaMicUse(ch) {
  *  算法 AEC 也照样拿得到参考信号（否则回声会静默地消不掉）。
  *  更少通道的设备只在显式 `mic` 模式下才猜"末两路"（可能是别的东西）。 */
 function alsaRefUse(ch) {
-  if (ch >= 8) return ALSA_REF_CHS.slice();
+  if (ch >= 8) {
+    return (alsaRefSel && alsaRefSel.length) ? alsaRefSel.slice()
+                                             : ALSA_REF_CHS.slice();
+  }
   if (ch >= 4 && selectedAlsaChannel() === 'mic') return [ch - 2, ch - 1];
   return null;
+}
+
+/** 累计回采两路的峰值（int16，绝对值）。峰值比 RMS 判别力强得多：
+ *  接了的那一路播报时是几千，没接的那一路永远只有 ±1~3。 */
+function alsaTrackRefPeak(payload, ch) {
+  if (ch < 8) return;
+  const n = Math.floor(payload.length / 2 / ch);
+  if (n <= 0) return;
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  for (let k = 0; k < 2; k++) {
+    const c = ch - 2 + k;
+    let p = alsaRefPeak[k];
+    for (let i = 0; i < n; i++) {
+      const v = dv.getInt16((i * ch + c) * 2, true);
+      const a = v < 0 ? -v : v;
+      if (a > p) p = a;
+    }
+    alsaRefPeak[k] = p;
+  }
+}
+
+/** 每 10s 复核一次回采通道：只有**真有信号**（≥16 LSB ≈ -66dBFS）的才进
+ *  farend。两路都在用就不动，避免每次统计窗口重复打日志。 */
+function alsaUpdateRefSel() {
+  if (alsaChans < 8) return;
+  const base = [alsaChans - 2, alsaChans - 1];
+  const live = base.filter((c, k) => alsaRefPeak[k] >= 16);
+  const sel = live.length ? live : base;
+  const same = alsaRefSel && sel.length === alsaRefSel.length
+               && sel.every((c, i) => c === alsaRefSel[i]);
+  if (same) return;
+  alsaRefSel = sel;
+  log('k', `回采（AEC farend）取 ch${sel.join('/')}`
+         + `｜峰值 ch${base[0]}=${alsaRefPeak[0]} ch${base[1]}=${alsaRefPeak[1]}`
+         + (live.length < base.length
+            ? '（另一路是数字静音，平均进 farend 只会白丢 6dB）' : ''));
 }
 
 /** 交错 s16le → 单声道 float32（-1..1）。``use`` 为 null 时全部平均。 */
@@ -2277,6 +2321,7 @@ function alsaPush(mono, ref, tsMs, pcm8) {
 function alsaLogStats() {
   const now = Date.now();
   const dt = (now - (alsaWindowT || now)) / 1000;
+  alsaUpdateRefSel();
   alsaWindowT = now;
   const rate = dt > 0 ? alsaChunksWindow / dt : 0;
   const warn = rate < 9;
@@ -2327,6 +2372,7 @@ function alsaOnBinary(buf) {
   alsaLastRxLag = Date.now() - (tsMs + alsaSkewMs);
 
   alsaMaybeCalibrate(f.payload, f.channels);
+  alsaTrackRefPeak(f.payload, f.channels);
   // mic 与 farend **从同一帧里各切一路** —— 对齐是天然的（D=0）
   const mic = alsaDownmix(f.payload, f.channels, alsaMicUse(f.channels));
   const refUse = alsaRefUse(f.channels);
@@ -2502,6 +2548,8 @@ function startAlsaSource() {
   alsaLastSeq = -1;
   alsaLastRxLag = 0;
   alsaSel = null;
+  alsaRefPeak = [0, 0];
+  alsaRefSel = null;
   alsaCalib = null; alsaCalibN = 0; alsaCalibDone = false;
   alsaCtxAnchor = null;
   alsaSkewMs = 0;
