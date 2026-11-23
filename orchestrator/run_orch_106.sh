@@ -55,14 +55,17 @@ export ORCH_TTS_RESUME_FADE_MS="${ORCH_TTS_RESUME_FADE_MS:-300}"
 # 必须用 "-" 保留显式空值；ORCH_FACE_SERVICE_URL= 才会回到本地 .so。
 # 本地 .so 仅适合单会话；需要时同时指定 ORCH_FACE_DB / ORCH_FACE_MODELS。
 export ORCH_ENABLE_FACE="${ORCH_ENABLE_FACE:-1}"
-export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8767}"
+# 默认走 8768（8PCM 门控变体）：下面 ORCH_FACE_PCM8 也默认为 1，
+# 两者必须配套 —— 8767 不看 PCM，发过去会被忽略并告警。要回 8767
+# 请同时显式设 ORCH_FACE_PCM8=0。
+export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8768}"
 export ORCH_FACE_SERVICE_TIMEOUT_S="${ORCH_FACE_SERVICE_TIMEOUT_S:-2.0}"
 # 8PCM 门控（8768 变体）：每次 detect 必须带客户端送来的 8 声道 PCM。
 # 客户端音频是 100ms 一块，但**不能**因此把 detect 也压到 10Hz —— 编排
 # 每帧从缓冲里切 40ms（640 采样）发一次，视频 25fps ⇒ 人脸 25Hz，
-# 同时保持「相邻 PCM 首尾相接」。开的时候 URL 必须指 8768。
-#   8767 = 只看图片帧（默认）；8768 = 图片 + 连续 8 声道 PCM 门控。
-export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-0}"
+# 同时保持「相邻 PCM 首尾相接」。开的时候 URL 必须指 8768（本脚本默认）。
+#   8767 = 只看图片帧；8768 = 图片 + 连续 8 声道 PCM 门控（默认）。
+export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-1}"
 export G1_FACE_DEBUG="${G1_FACE_DEBUG:-0}"
 
 # 算法 AEC 的 D 必须按设备实测；250ms 只是占位，默认仍为浏览器 AEC。

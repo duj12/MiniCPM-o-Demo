@@ -185,6 +185,17 @@
         <input type="checkbox" id="rawRec" checked>
         <span>录制原始视频（服务端落盘，供离线复现）</span>
       </label>
+      <label style="display:block;margin:8px 0">
+        感知模式：
+        <!-- ⚠️ 会话开始时声明，整场不变（不是交互阶段）。值必须与
+             interaction.perception.PerceptionMode 一致，否则服务端
+             认不出来会退回 full。选了会记住（localStorage）。 -->
+        <select id="perceptionMode">
+          <option value="full">full（完整版：人脸 + 视觉）</option>
+          <option value="face_voice">face_voice（人脸 + 语音，无 VLM）</option>
+          <option value="voice_only">voice_only（纯语音）</option>
+        </select>
+      </label>
       <button id="btnStart" class="primary">开始会话</button>
       <button id="btnStop" class="danger">停止</button>
     </div>
@@ -259,14 +270,6 @@
         </div>
       </div>
     </details>
-    <div style="margin-top:8px;font-size:12px;color:#888">
-      算法服务 AEC 需要 <b>外放</b>（戴耳机没有回声路径）。「延迟」面板显示
-      当前 D 与落位锚点来源；「音频」面板显示<b>设备输出延迟</b> ——
-      它和 D 是绑在一起的，<b>中途跳变就说明音频会话被重建了</b>，
-      固定 D 随即失效（日志里会打 <code>[音频会话]</code>）。
-    </div>
-    <div class="stats" id="delayinfo">延迟：未测量</div>
-    <div class="stats" id="audiostat">音频：未开始</div>
     <div class="stats" id="stats">未开始</div>
   </div>
   <div class="col">
@@ -997,6 +1000,31 @@ function initAecMode() {
   // onchange 在别处已绑（切换逻辑），这里只加持久化
   el.addEventListener('change', () => {
     try { localStorage.setItem(AEC_MODE_KEY, el.value); } catch (e) {}
+  });
+}
+
+/** 感知模式（session.start 里声明，整场不变）。
+ *
+ *  取值必须与 `interaction.perception.PerceptionMode` 的**字符串值**一致：
+ *  full / face_voice / voice_only。服务端 `perception_mode_from_hello`
+ *  认不出来会退回 full —— 所以这里不做别名，选项和枚举一一对应。 */
+const PERCEPTION_MODE_KEY = 'orch_perception_mode';
+const PERCEPTION_MODES = ['full', 'face_voice', 'voice_only'];
+function selectedPerceptionMode() {
+  const el = $('perceptionMode');
+  const v = el ? el.value : 'full';
+  return PERCEPTION_MODES.indexOf(v) >= 0 ? v : 'full';
+}
+/** 恢复上次选择（刷新后保持），并绑定变更持久化。 */
+function initPerceptionMode() {
+  const el = $('perceptionMode');
+  if (!el) return;
+  try {
+    const saved = localStorage.getItem(PERCEPTION_MODE_KEY);
+    if (saved && PERCEPTION_MODES.indexOf(saved) >= 0) el.value = saved;
+  } catch (e) { /* ignore */ }
+  el.addEventListener('change', () => {
+    try { localStorage.setItem(PERCEPTION_MODE_KEY, el.value); } catch (e) {}
   });
 }
 
@@ -2895,6 +2923,7 @@ $('btnStart').onclick = async () => {
     }
     // 高级参数：只在**有值**时才放进 payload（空 = 服务端用默认）
     const { asr: advAsr, systemPrompt: advPrompt } = collectAdvParams();
+    const perceptionMode = selectedPerceptionMode();
     const startPayload = {
       identity: {
         page: 'orchestrator-test',
@@ -2907,6 +2936,9 @@ $('btnStart').onclick = async () => {
       // 能力位：本前端会在 tts.start 后立刻**承诺**起播时刻，服务端据此
       // 精确落位参考轨。没有这一位的客户端会让服务端退回预测落位。
       caps: ['playback_anchor'],
+      // 感知模式：服务端在会话开始时据此决定初始化哪些采集端
+      // （人脸 / VLM）。顶层字段优先于 caps 里的同名字符串。
+      perception_mode: perceptionMode,
       // 请服务端把原始视频落盘、会话结束时与 mic.wav 合成复现文件。
       // ⚠️ **必须显式请求**：replay 工具也会连进来发 video_face，若默认开
       //    就会在复现时又写一份原始转储，越滚越多。
@@ -2920,7 +2952,7 @@ $('btnStart').onclick = async () => {
     // ⚠️ 首次连接时输入框本来是空的，这里填上；用户改过（localStorage
     //    有存档）就不覆盖，免得把用户的设置冲掉。
     applyServerDefaults(ready && ready.defaults);
-    log('v', `会话已建立（回声消除=${aecMode}）`);
+    log('v', `会话已建立（回声消除=${aecMode}，感知模式=${perceptionMode}）`);
     if (Object.keys(advAsr).length) {
       log('k', 'ASR 参数覆盖：' + JSON.stringify(advAsr));
     }
@@ -3000,6 +3032,7 @@ $('btnStop').onclick = async () => {
 };
 
 initAecMode();
+initPerceptionMode();
 initAdvParams();
 initAudioSource();
 initCamRotate();
