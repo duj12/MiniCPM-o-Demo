@@ -16,6 +16,40 @@ message McpServers {
   repeated McpServer servers = 1;
 }
 
+// 设备工具声明（feat_远端agent设备工具执行回传_v1）：E2E 下发给 Agent 注册 LLM 工具表，
+// 执行回传 E2E（AgentEvent.tool_call → AgentAction.tool_result），Agent 不连接 设备。
+message ToolSpec {
+  string name = 1;
+  string description = 2;
+  string input_schema_json = 3;   // JSON Schema 字符串（parameters）
+}
+
+message DeviceTools {
+  bool enabled = 1;
+  repeated ToolSpec tools = 2;
+}
+
+message ToolCall {
+  string call_id = 1;
+  string name = 2;
+  string arguments_json = 3;
+}
+
+message ToolResult {
+  string call_id = 1;
+  string status = 2;              // ok / error / timeout / cancelled
+  string result_json = 3;
+}
+
+message DeviceTaskProgress {
+  string task_id = 1;          // task-demo-xxx
+  string name = 2;             // 工具名，如 navigate_to_station
+  string status = 3;           // working / failed / completed
+  string status_message = 4;   // 人话：前往前台，剩余约14秒
+  int64 remaining_s = 5;       // 解析出的剩余秒数；解析失败为 0
+  string answer = 6;           // completed 可选：预配的到站介绍，非空则直接拿它播报
+}
+
 message Affect {
   string label = 1;
   double confidence = 2;
@@ -28,6 +62,8 @@ message AgentAction {
     INSERT = 2;
     YIELD = 3;
     END = 4;
+    TOOL_RESULT = 5;   // 设备工具执行结果回灌（随轮 ci/epoch 关联，旧轮丢弃）
+    DEVICE_TASK_PROGRESS = 6;  // 设备任务进度节点（working 节流上报，可选播报）
   }
   Type act = 1;
   string session_id = 2;
@@ -43,16 +79,25 @@ message AgentAction {
   optional string ai_style = 12;
   Affect affect = 13;
   optional string language = 14;
+  DeviceTools device_tools = 15;   // 首个 ANSWER 携带（声明下发；与 mcp_servers 互补）
+  ToolResult tool_result = 16;     // TOOL_RESULT 专用：执行结果回灌
+  DeviceTaskProgress device_task_progress = 17;  // DEVICE_TASK_PROGRESS 专用
+  optional string persona = 18;        // 本轮人设（替代内置 _PERSONA；未携带 = 默认人设）
+  optional int32 history_turns = 19;   // 记忆的历史轮数（每轮 user+assistant 2 条；未携带 = 会话默认）
+  optional double temperature = 20;    // 本轮模型温度（未携带 = 平台默认）
   // ASR 感知（P05）：噪声突发与信噪比。只在 IC 真正给出时才置位，
   // 用 optional 保留"没测出来"与"值为 false / 0"的区别。
-  optional bool noise_burst_detected = 15;
-  optional string noise_burst_type = 16;
-  optional double snr_db = 17;
+  optional bool noise_burst_detected = 21;
+  optional string noise_burst_type = 22;
+  optional double snr_db = 23;
   // ASR 感知（SOP15）：语音情绪标签，如 "neutral" / "happy"。
   // ⚠️ 与上面的 `Affect` 是两个独立信号，不许互相覆盖 —— 那是策略侧的
   //    多模态情绪，这只是纯音频模型给的。
+  optional string emotion = 24;
+  // 会话感知模式（IC AgentSink.perception_mode）：full / face_voice / voice_only。
+  // 未携带 = 编排侧未声明；纯语音场景不应从"视觉为空"反推。
   // 新字段一律往**后**加号，不要回头插空或复用已被删掉的号。
-  optional string emotion = 18;
+  optional string perception_mode = 25;
 }
 
 message AgentState {

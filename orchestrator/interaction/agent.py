@@ -126,6 +126,10 @@ class AgentClient:
                 msg.noise_burst_type = str(event["noise_burst_type"])
             if event.get("snr_db") is not None:
                 msg.snr_db = float(event["snr_db"])
+            if event.get("perception_mode"):
+                # 会话级感知模式（IC AgentSink 新增）：full / face_voice / voice_only。
+                # 智脑不从「视觉为空」反推，只能由这里显式告知。
+                msg.perception_mode = str(event["perception_mode"])
             for server in self._mcp_servers:
                 msg.mcp_servers.servers.add(**server)
             try:
