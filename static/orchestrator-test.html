@@ -118,6 +118,52 @@
         </select>
       </label>
       <label style="display:block;margin-bottom:8px">
+        采集画面比例：
+        <!-- ⚠️ 摄像头**原生不是 16:9** 的设备（AGV 上的 1:1 方形相机）必须
+             选「1:1」：默认请求 1280×720 时，驱动/HAL 会把方画面**非等比
+             重采样**成 16:9 —— 录下来纵向压扁，人脸检测也检不出来。
+             选「跟随设备」则不约束宽高，由浏览器挑最接近原生的模式。 -->
+        <select id="camAspect">
+          <option value="device">设备默认（请求 640×360）</option>
+          <option value="square">1:1 方形（请求 640×640）</option>
+          <option value="native">跟随设备（不约束宽高）</option>
+        </select>
+      </label>
+      <label style="display:block;margin-bottom:8px">
+        画面修正（驱动把画面拉变形时用）：
+        <!-- ⚠️ 有些设备（AGV 上的外接相机）**驱动会把采集到的画面非等比
+             重采样到请求的宽高**：请求什么比例，存下来就是什么比例，人像
+             却被横向拉宽/纵向压扁。这里指定**真实**的画面比例：请求按它
+             要尺寸、抓帧画布也按它输出（源被重采样回正常比例）。选「不
+             修正」= 完全相信驱动报告的宽高比。 -->
+        <select id="camFix">
+          <option value="off">不修正（相信驱动）</option>
+          <option value="3:4">竖向 3:4（480×640）</option>
+          <option value="9:16">竖向 9:16（360×640）</option>
+          <option value="4:3">横向 4:3（640×480）</option>
+          <option value="16:9">横向 16:9（640×360）</option>
+        </select>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
+        <!-- ⚠️ 上面那个只是**选请求/画面比例**，对 AGV 那台不起作用：实测
+             它的驱动是「先把真实场景横向拉宽 ~1.75 倍画进内部画布，再按
+             请求比例裁剪」，所以无论请求什么比例，内容仍是拉宽的（真圆
+             → 54×32 的横椭圆）。唯一有效的办法是按**实测倍率横向压回去**。
+             会话中拖动立即生效（只改输出宽度，源尺寸/人脸坐标不变）。 -->
+        <span>横向压缩</span>
+        <input type="range" id="camSqueeze" min="1" max="2" step="0.05" value="1"
+               style="width:150px">
+        <span id="camSqueezeVal" style="min-width:52px">关闭</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
+        <!-- ⚠️ 默认**关**：检不到脸 ≠ 角度反了。AGV 实测过人就在镜头前
+             大特写，人脸检出率 0，这条启发式把本来就是正的画面翻 180°，
+             还写进 localStorage 让之后每场都倒着。只有**确认相机装反**的
+             设备才开（开了也只翻一次，且会记住）。 -->
+        <input type="checkbox" id="camAutoRot">
+        <span>自动纠偏（检不到脸时翻 180°，默认关）</span>
+      </label>
+      <label style="display:block;margin-bottom:8px">
         回声消除：
         <!-- 默认 **browser**（浏览器原生 AEC）：开箱即用、不依赖任何
              服务端配置与离线测出的 D，网络延迟也不影响它。
@@ -1049,19 +1095,253 @@ function selectedCamRotate() {
   return (v === 90 || v === 180 || v === 270) ? v : 0;
 }
 
+/** 标记「CAM_ROT_KEY 是自动纠偏写的」—— 迁移用，见 initCamRotate。 */
+const CAM_ROT_AUTO_KEY = 'orch_cam_rot_auto';
+/** 2026-11-21 那次迁移的一次性开关（每个浏览器 profile 只跑一遍）。 */
+const CAM_ROT_MIGR_KEY = 'orch_cam_rot_migr2';
+
 function initCamRotate() {
   const el = $('camRotate');
   if (!el) return;
+  // 一次性清理被误判的旧值：旧版自动纠偏把翻出来的 180° 写进了
+  // CAM_ROT_KEY，被误翻的设备之后**每一场都倒着**。
+  //   · 带 _auto 标记的（新版写的）→ 直接删；
+  //   · 老版本没打标记，无从区分「自动翻的 180°」和「用户手工选的」，
+  //     所以升级到这一版时**统一重置回 0° 一次**，并在日志里说明
+  //     —— 手工选过的用户重选一次即可，比每场都倒着好。
+  try {
+    if (localStorage.getItem(CAM_ROT_AUTO_KEY) === '1') {
+      localStorage.removeItem(CAM_ROT_KEY);
+      localStorage.removeItem(CAM_ROT_AUTO_KEY);
+      log('v', '清理了旧版自动纠偏留下的旋转值（之前那场被翻的 180°）');
+    }
+    if (localStorage.getItem(CAM_ROT_MIGR_KEY) !== '1') {
+      localStorage.setItem(CAM_ROT_MIGR_KEY, '1');
+      const old = parseInt(localStorage.getItem(CAM_ROT_KEY) || '0', 10);
+      if (old === 180 || old === 270) {
+        localStorage.removeItem(CAM_ROT_KEY);
+        log('v', `画面旋转残留 ${old}° 已重置为 0°（很可能是旧版自动纠偏误翻的；`
+               + '如果你确实要这个角度，请在下面重新选一次）');
+      }
+    }
+  } catch (e) { /* ignore */ }
   try {
     const saved = parseInt(localStorage.getItem(CAM_ROT_KEY) || '0', 10);
     if (saved === 90 || saved === 180 || saved === 270) el.value = String(saved);
   } catch (e) { /* ignore */ }
   el.addEventListener('change', () => {
-    try { localStorage.setItem(CAM_ROT_KEY, el.value); } catch (e) {}
+    try {
+      localStorage.setItem(CAM_ROT_KEY, el.value);
+      // 用户自己选的 = 不是猜的，撤掉自动纠偏的标记
+      localStorage.removeItem(CAM_ROT_AUTO_KEY);
+    } catch (e) {}
     if (running) log('e', '画面旋转已改 —— **下次开始会话才生效**（尺寸会话内锁死）');
   });
   // 0° 时沿用原来的 <video> 预览
   syncPreviewMode(selectedCamRotate());
+}
+
+/* ---------- 采集画面比例（getUserMedia 约束） ---------- */
+
+const CAM_ASPECT_KEY = 'orch_cam_aspect';
+
+function selectedCamAspect() {
+  const el = $('camAspect');
+  const v = el ? el.value : 'device';
+  return (v === 'square' || v === 'native') ? v : 'device';
+}
+
+/* ---------- 画面修正（驱动变形时用） ----------
+ *
+ *  某些相机驱动/HAL 会**把画面非等比重采样到请求的宽高**：请求 16:9 就
+ *  得到纵向压扁的人像，请求 1:1 就得到横向拉宽的人像 —— 录下来的比例
+ *  永远等于请求的比例，跟真实场景无关。此时只能在**请求尺寸**和**画布
+ *  输出**上同时改用真实比例，让驱动的那次重采样正好抵消。
+ */
+const CAM_FIX_KEY = 'orch_cam_fix';
+// 长边统一压到 640：1280×1280 那档实测只有 5.4fps，编码把主线程占满，
+// AlsaServer 收包被饿死（41.5s 墙钟只跑出 20.3s 音频）。640 长边既能
+// 保住 25fps，也够人脸服务用。
+const CAM_FIX_SIZES = {
+  '3:4': [480, 640],
+  '9:16': [360, 640],
+  '4:3': [640, 480],
+  '16:9': [640, 360],
+};
+
+function selectedCamFix() {
+  const el = $('camFix');
+  const v = el ? el.value : 'off';
+  return CAM_FIX_SIZES[v] ? v : 'off';
+}
+
+function initCamFix() {
+  const el = $('camFix');
+  if (!el) return;
+  let saved = null;
+  try { saved = localStorage.getItem(CAM_FIX_KEY); } catch (e) { /* ignore */ }
+  if (saved && CAM_FIX_SIZES[saved]) el.value = saved;
+  // AGV 实测（2026-11-21）：4:3 请求 + 横向压缩 ×1.75 出来 366×480，比例正；
+  // 只有 Android（那台 AGV 大屏）才改默认，笔记本摄像头保持不修正。
+  else if (isAndroid()) el.value = '4:3';
+  el.addEventListener('change', () => {
+    try { localStorage.setItem(CAM_FIX_KEY, el.value); } catch (e) {}
+    if (running) log('e', '画面修正已改 —— **下次开始会话才生效**（尺寸会话内锁死）');
+  });
+}
+
+/* ---------- 横向压缩倍率（真正修形变的那一条） ----------
+ *
+ *  2026-11-21 实测（106 AGV `dev_8cih39vf-alsa`）：拿手机背面两颗**物理上
+ *  的正圆**镜头当尺子，四种请求全量出 1.70~1.78 的横椭圆 —— 4:3 请求
+ *  1.70、16:9 请求 1.78、竖屏 3:4 请求也一样。倍数**不随请求比例变**，
+ *  说明驱动是「先把场景横向拉宽 ~1.75 倍画进内部画布，再按请求比例裁剪」。
+ *  所以上面那个比例选择器改的只是**显示框**，框里的内容照样是扁的。
+ *  真正能修的是这一条：把源按倍率横向压回去，输出 = (源宽/倍率) × 源高。
+ */
+const CAM_SQUEEZE_KEY = 'orch_cam_squeeze';
+
+function selectedCamSqueeze() {
+  const el = $('camSqueeze');
+  const v = el ? parseFloat(el.value) : 1;
+  if (!isFinite(v) || v < 1) return 1;
+  return Math.min(2, v);
+}
+
+/** 会话中拖滑块立即生效：只改输出宽度，源尺寸与旋转都不动
+ *  （服务端只认首帧的 src_w/src_h，人脸框坐标系不受影响）。 */
+function recomputeLockedOut() {
+  const L = _lockedFrame;
+  if (!L) return;
+  const k = selectedCamSqueeze();
+  L.squeeze = k;
+  L.outW = Math.max(2, Math.round(L.baseW / k));
+  L.outH = L.baseH;
+  applyStageAspect();
+}
+
+function initCamSqueeze() {
+  const el = $('camSqueeze');
+  if (!el) return;
+  let saved = NaN;
+  try { saved = parseFloat(localStorage.getItem(CAM_SQUEEZE_KEY)); } catch (e) { /* ignore */ }
+  if (isFinite(saved) && saved >= 1 && saved <= 2) el.value = String(saved);
+  // AGV 上实测 1.75 最正（真圆镜头量出来 1.70~1.78）；笔记本摄像头不能压。
+  else if (isAndroid()) el.value = '1.75';
+  const show = () => {
+    const lab = $('camSqueezeVal');
+    const k = selectedCamSqueeze();
+    if (lab) lab.textContent = k <= 1.001 ? '关闭' : `×${k.toFixed(2)}`;
+  };
+  show();
+  el.addEventListener('input', () => {
+    show();
+    try { localStorage.setItem(CAM_SQUEEZE_KEY, el.value); } catch (e) {}
+    recomputeLockedOut();
+  });
+}
+
+/** 摄像头 getConstraints。
+ *
+ *  AGV 实测（2026-11-21，`s-909a075a7a2e`）：那台设备的传感器是 **1:1**，
+ *  我们请求 1280×720 后驱动直接**非等比重采样**（横向拉宽 = 纵向压扁），
+ *  于是①录下来人像变形、②人脸检测一次都没检出（脸被压短了）。
+ *  三种模式：
+ *    device —— 请求 1280×720（Windows 笔记本的 16:9 摄像头，默认）
+ *    square —— 请求 1280×1280 + aspectRatio 1（方形传感器）
+ *    native —— 一个宽高都不约束，由浏览器挑最接近原生的模式
+ */
+function camVideoConstraints() {
+  const base = { facingMode: 'user' };
+  // 画面修正优先级最高：它指定的是**真实**画面比例，请求尺寸必须跟着它
+  const fix = selectedCamFix();
+  if (fix !== 'off') {
+    const [w, h] = CAM_FIX_SIZES[fix];
+    return Object.assign(base, { width: { ideal: w }, height: { ideal: h } });
+  }
+  const a = selectedCamAspect();
+  if (a === 'native') return base;
+  if (a === 'square') {
+    return Object.assign(base, {
+      width: { ideal: 640 }, height: { ideal: 640 },
+      aspectRatio: { ideal: 1 },
+    });
+  }
+  return Object.assign(base, {
+    width: { ideal: 640 }, height: { ideal: 360 },
+  });
+}
+
+/** 把**实际生效**的摄像头参数打出来 —— 「录下来变形」只能靠这行定案：
+ *  请求值和 settings 不一致，说明被驱动改写了。 */
+function logVideoSettings() {
+  try {
+    const tr = videoStream && videoStream.getVideoTracks()[0];
+    if (!tr) return;
+    const s = (tr.getSettings && tr.getSettings()) || {};
+    const ratio = s.width && s.height
+      ? (s.aspectRatio || s.width / s.height) : 0;
+    log('k', `摄像头实际生效：${s.width || '?'}×${s.height || '?'}`
+             + `（比例 ${Number(ratio).toFixed(3)}）`
+             + (s.frameRate ? ` ${Math.round(s.frameRate)}fps` : '')
+             + (s.deviceId ? ` dev=${String(s.deviceId).slice(0, 8)}` : ''));
+    if (tr.getCapabilities) {
+      const c = tr.getCapabilities() || {};
+      const r = (x) => (x && x.min != null) ? `${x.min}~${x.max}` : '?';
+      log('k', `摄像头能力：宽 ${r(c.width)} 高 ${r(c.height)}`
+               + ` 比例 ${r(c.aspectRatio)}`
+               + (c.frameRate ? ` 帧率 ${r(c.frameRate)}` : '')
+               + (c.resizeMode ? ` resizeMode=${c.resizeMode.join('/')}` : ''));
+    }
+    if (selectedCamAspect() === 'square' && s.width && s.height
+        && Math.abs(s.width / s.height - 1) > 0.05) {
+      log('e', `⚠️ 选了「1:1 方形」，实际拿到 ${s.width}×${s.height} —— `
+               + '这台设备不支持方形模式（看上面「摄像头能力」那行，'
+               + '换成它支持的宽高比）');
+    }
+    // 请求 16:9 却拿到别的比例 ⇒ 驱动多半在**非等比重采样**，
+    // 画面会横向拉宽/纵向压扁（AGV 就是这样）。让你能一眼看出该改哪档。
+    if (selectedCamAspect() === 'device' && s.width && s.height
+        && Math.abs(s.width / s.height - 16 / 9) > 0.08) {
+      log('e', `⚠️ 请求的是 16:9（1280×720），实际是 ${s.width}×${s.height}`
+               + `（${(s.width / s.height).toFixed(2)}:1）—— 驱动可能在拉伸画面。`
+               + '若录下来人像变形，把「采集画面比例」改成「跟随设备」或「1:1 方形」');
+    }
+  } catch (e) { /* getCapabilities 不是所有浏览器都有 */ }
+}
+
+function initCamAspect() {
+  const el = $('camAspect');
+  if (!el) return;
+  try {
+    const saved = localStorage.getItem(CAM_ASPECT_KEY);
+    if (saved === 'square' || saved === 'native') el.value = saved;
+  } catch (e) { /* ignore */ }
+  el.addEventListener('change', () => {
+    try { localStorage.setItem(CAM_ASPECT_KEY, el.value); } catch (e) {}
+    if (running) log('e', '采集比例已改 —— **下次开始会话才生效**（尺寸会话内锁死）');
+  });
+}
+
+/* ---------- 自动纠偏（默认关） ---------- */
+
+const CAM_AUTOROT_KEY = 'orch_cam_autorot';
+
+function camAutoRotEnabled() {
+  const el = $('camAutoRot');
+  return !!(el && el.checked);
+}
+
+function initCamAutoRot() {
+  const el = $('camAutoRot');
+  if (!el) return;
+  try { el.checked = localStorage.getItem(CAM_AUTOROT_KEY) === '1'; } catch (e) {}
+  el.addEventListener('change', () => {
+    try {
+      localStorage.setItem(CAM_AUTOROT_KEY, el.checked ? '1' : '0');
+    } catch (e) {}
+    log('v', '自动纠偏 → ' + (el.checked ? '开' : '关'));
+  });
 }
 
 /** 0° → 用 <video>；非 0° → 用 <img> 显示"发出去的那张"。
@@ -1070,7 +1350,9 @@ function initCamRotate() {
 function syncPreviewMode(rot) {
   const v = $('cam'), img = $('camview');
   if (!v || !img) return;
-  const rotated = (rot % 360) !== 0;
+  // 画面修正/横向压缩时也要看"真正发出去的那张" —— 用户要照它判断比例对不对
+  const rotated = (rot % 360) !== 0 || selectedCamFix() !== 'off'
+                  || selectedCamSqueeze() > 1.001;
   img.style.display = rotated ? 'block' : 'none';
   v.style.position = rotated ? 'absolute' : '';
   v.style.inset = rotated ? '0' : '';
@@ -1086,7 +1368,8 @@ function applyStageAspect() {
   const stage = $('stage');
   if (!stage) return;
   const L = _lockedFrame;
-  if (!L || (L.rot % 360) === 0) {
+  if (!L || ((L.rot % 360) === 0 && (L.fix || 'off') === 'off'
+             && (L.squeeze || 1) <= 1.001)) {
     stage.style.maxWidth = '';
     stage.style.margin = '';
     return;
@@ -1289,10 +1572,11 @@ async function startCapture() {
       videoStream = null;
     } else {
       videoStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: camVideoConstraints(),
       });
       $('cam').srcObject = videoStream;
       setCamState('ok', '');
+      logVideoSettings();
     }
   } catch (e) {
     // 设备存在但被占用 / 被拒绝（权限）—— 同样降级，别把会话带崩
@@ -1401,15 +1685,23 @@ async function startCapture() {
       const swap = (rot % 180) !== 0;
       const rw = swap ? vh : vw, rh = swap ? vw : vh;
       const s = Math.min(1, maxW / rw, maxH / rh);
+      const fix = selectedCamFix();
+      const ls = fix !== 'off' ? fix : null;
       _lockedFrame = {
-        srcW: vw, srcH: vh, rot: rot,
-        outW: Math.max(2, Math.round(rw * s)),
-        outH: Math.max(2, Math.round(rh * s)),
+        srcW: vw, srcH: vh, rot: rot, fix: fix, squeeze: 1,
+        // baseW/baseH = 压缩**前**的绘制尺寸；实际输出由 recomputeLockedOut()
+        // 按「横向压缩」倍率算出（outW = baseW / 倍率）
+        baseW: ls ? CAM_FIX_SIZES[ls][0] : Math.max(2, Math.round(rw * s)),
+        baseH: ls ? CAM_FIX_SIZES[ls][1] : Math.max(2, Math.round(rh * s)),
+        outW: 0, outH: 0,
       };
+      recomputeLockedOut();
       syncPreviewMode(rot);
-      applyStageAspect();
+      const _k = _lockedFrame.squeeze;
       log('k', `抓帧锁定：源 ${vw}×${vh}，旋转 ${rot}°，`
-             + `输出 ${_lockedFrame.outW}×${_lockedFrame.outH}`);
+             + `输出 ${_lockedFrame.outW}×${_lockedFrame.outH}`
+             + (ls ? `（画面修正 ${ls}` : `（源比例 ${(rw / rh).toFixed(3)}`)
+             + (_k > 1.001 ? `，横向压缩 ×${_k.toFixed(2)}）` : '，未压缩）'));
       if (rot !== 0) {
         log('m', '旋转在**抓帧画布**上完成 —— 发给人脸/Omni/录制的就是'
                + '画面上看到的这张，所以人脸框不会错位');
@@ -1543,15 +1835,14 @@ async function startCapture() {
   //    人脸侧的取舍：320×240 的检测分只有 0.70~0.77，过不了 IC 迎宾门禁；
   //    640×480 是 0.82~0.85。640×360 落在这两者之间 —— **上线前必须复测
   //    迎宾是否仍能到 HIGH**。若掉档，先抬 `VIDEO_MAX_DIM`，别去动音频侧。
-  // ⚠️ **只对 Android 大屏降分辨率**。Windows/笔记本走浏览器麦克风时保持
-  //    原来的 1280×720 q0.9 —— 那条路径从来没有主线程压力（实测 20.9fps），
-  //    不能因为修 Android 的问题把它的画质/人脸分拖下来。
   const ON_ANDROID = isAndroid();
-  // Android 用正方形上限（旋转后长边才是 640）；其它平台沿用原来的
-  // 1280×720 包围盒 —— 输出尺寸与改动前**完全一致**。
-  const VIDEO_BOX_W = ON_ANDROID ? 640 : 1280;
-  const VIDEO_BOX_H = ON_ANDROID ? 640 : 720;
-  const VIDEO_Q = ON_ANDROID ? 0.6 : 0.9;
+  // 长边**一律 640**（不再按平台分档）：1280 那档在 AGV 上只有 5.4fps，
+  // JPEG 编码把主线程占满 ⇒ 抓帧掉到 25fps 以下、AlsaServer 收包被饿死
+  // （`s-6120accee866`：41.5s 墙钟只跑出 20.3s 音频）。640 长边才是
+  // 「25fps + 音频不丢」的档位，也够人脸服务用（它按 640 缩放）。
+  const VIDEO_BOX_W = 640;
+  const VIDEO_BOX_H = 640;
+  const VIDEO_Q = ON_ANDROID ? 0.6 : 0.8;
   // ⚠️ **25fps 不能降**：人脸服务要 24fps 输入。主线程的负担改由
   //    「长边 640 + 编码移到浏览器后台线程」来消，而不是降帧率。
   const VIDEO_TICK_MS = 40;          // 25fps
@@ -1596,7 +1887,9 @@ async function startCapture() {
           // 非 0° 时预览**原样显示这一张**（与框所在的图逐像素一致）。
           // ⚠️ 预览限速 5fps：给 <img> 换 src 会触发 JPEG 解码 + 纹理
           //    上传，都占主线程；算法要的是"送出去的那张"，预览够看即可。
-          if (_lockedFrame && (_lockedFrame.rot % 360) !== 0) {
+          if (_lockedFrame && ((_lockedFrame.rot % 360) !== 0
+                               || _lockedFrame.fix !== 'off'
+                               || (_lockedFrame.squeeze || 1) > 1.001)) {
             const nowMs = Date.now();
             if (nowMs - (startVideoCapture._previewAt || 0) >= 200) {
               startVideoCapture._previewAt = nowMs;
@@ -1658,6 +1951,11 @@ const ALSA_CHUNK = 1600;
 //    延迟 D，D 一错回声就消不掉）。
 const ALSA_MIC_CHS = [2, 3, 4, 5];
 const ALSA_REF_CHS = [6, 7];
+// ⚠️ 实测（2026-11-21，106 AGV）：**ch7 恒为数字静音**（全部录制里都是
+//    ±1 LSB ≈ -92.8dBFS），只有 ch6 真有回采。两路直接平均 → farend 白低
+//    6dB，还掺进量化噪声。所以按本会话的**峰值**自动只取接了的那一路。
+let alsaRefPeak = [0, 0];   // 回采两路（ch n-2 / n-1）本会话峰值，int16 单位
+let alsaRefSel = null;      // 本会话实际采用的通道（绝对下标）；null=默认两路
 
 let alsaWs = null;
 let alsaChans = 8, alsaRate = 16000;
@@ -1681,6 +1979,14 @@ let alsaCalib = null, alsaCalibN = 0, alsaCalibDone = false;
 let alsaCtxAnchor = null;         // {ctx, wall}：AudioContext ↔ 墙钟 的锚点对
 let alsaSkewMs = 0;               // 设备与浏览器是**两台机器**时的时钟偏差
 let alsaDropLogged = false;
+// ALSA 长连的自愈状态：以前 ws 一断就永久哑了（视频照发、音频全无），
+// 页面只有"已断开"三个字，用户不知道要重载页面。
+let alsaWantOpen = false;         // 本次采集要求 ALSA 保持长连（重连的依据）
+let alsaCurrentUrl = '';
+let alsaReconnectTimer = null;
+let alsaReconnectN = 0;
+let alsaWatchdogTimer = null;
+let alsaLastFrameT = 0;           // 最近一帧到达的墙钟（看门狗判"断流"）
 
 function setAlsaStat(msg, color) {
   const el = $('alsaStat');
@@ -1791,9 +2097,48 @@ function alsaMicUse(ch) {
  *  算法 AEC 也照样拿得到参考信号（否则回声会静默地消不掉）。
  *  更少通道的设备只在显式 `mic` 模式下才猜"末两路"（可能是别的东西）。 */
 function alsaRefUse(ch) {
-  if (ch >= 8) return ALSA_REF_CHS.slice();
+  if (ch >= 8) {
+    return (alsaRefSel && alsaRefSel.length) ? alsaRefSel.slice()
+                                             : ALSA_REF_CHS.slice();
+  }
   if (ch >= 4 && selectedAlsaChannel() === 'mic') return [ch - 2, ch - 1];
   return null;
+}
+
+/** 累计回采两路的峰值（int16，绝对值）。峰值比 RMS 判别力强得多：
+ *  接了的那一路播报时是几千，没接的那一路永远只有 ±1~3。 */
+function alsaTrackRefPeak(payload, ch) {
+  if (ch < 8) return;
+  const n = Math.floor(payload.length / 2 / ch);
+  if (n <= 0) return;
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  for (let k = 0; k < 2; k++) {
+    const c = ch - 2 + k;
+    let p = alsaRefPeak[k];
+    for (let i = 0; i < n; i++) {
+      const v = dv.getInt16((i * ch + c) * 2, true);
+      const a = v < 0 ? -v : v;
+      if (a > p) p = a;
+    }
+    alsaRefPeak[k] = p;
+  }
+}
+
+/** 每 10s 复核一次回采通道：只有**真有信号**（≥16 LSB ≈ -66dBFS）的才进
+ *  farend。两路都在用就不动，避免每次统计窗口重复打日志。 */
+function alsaUpdateRefSel() {
+  if (alsaChans < 8) return;
+  const base = [alsaChans - 2, alsaChans - 1];
+  const live = base.filter((c, k) => alsaRefPeak[k] >= 16);
+  const sel = live.length ? live : base;
+  const same = alsaRefSel && sel.length === alsaRefSel.length
+               && sel.every((c, i) => c === alsaRefSel[i]);
+  if (same) return;
+  alsaRefSel = sel;
+  log('k', `回采（AEC farend）取 ch${sel.join('/')}`
+         + `｜峰值 ch${base[0]}=${alsaRefPeak[0]} ch${base[1]}=${alsaRefPeak[1]}`
+         + (live.length < base.length
+            ? '（另一路是数字静音，平均进 farend 只会白丢 6dB）' : ''));
 }
 
 /** 交错 s16le → 单声道 float32（-1..1）。``use`` 为 null 时全部平均。 */
@@ -1976,6 +2321,7 @@ function alsaPush(mono, ref, tsMs, pcm8) {
 function alsaLogStats() {
   const now = Date.now();
   const dt = (now - (alsaWindowT || now)) / 1000;
+  alsaUpdateRefSel();
   alsaWindowT = now;
   const rate = dt > 0 ? alsaChunksWindow / dt : 0;
   const warn = rate < 9;
@@ -1983,6 +2329,7 @@ function alsaLogStats() {
       `AlsaServer ${dt.toFixed(1)}s：收帧 ${alsaFramesIn}`
       + ` 发送 ${alsaChunksWindow} 块（${rate.toFixed(1)}/s，正常 10/s）`
       + ` 丢帧 ${alsaSeqGaps} 滞后 ${alsaLastRxLag.toFixed(0)}ms`
+      + (alsaReconnectN ? ` 重连 ${alsaReconnectN} 次` : '')
       + (warn ? ' ⚠️ 音频没跑满实时 —— 先查视频编码是否还在抢主线程' : ''));
   alsaFramesIn = 0;
   alsaChunksWindow = 0;
@@ -1994,6 +2341,7 @@ function alsaOnBinary(buf) {
     log('e', 'AlsaServer 帧头解析失败 —— 丢弃该帧');
     return;
   }
+  alsaLastFrameT = Date.now();   // 看门狗：这一路还活着
   if (f.channels) alsaChans = f.channels;
   if (f.sampleRate) alsaRate = f.sampleRate;
 
@@ -2024,6 +2372,7 @@ function alsaOnBinary(buf) {
   alsaLastRxLag = Date.now() - (tsMs + alsaSkewMs);
 
   alsaMaybeCalibrate(f.payload, f.channels);
+  alsaTrackRefPeak(f.payload, f.channels);
   // mic 与 farend **从同一帧里各切一路** —— 对齐是天然的（D=0）
   const mic = alsaDownmix(f.payload, f.channels, alsaMicUse(f.channels));
   const refUse = alsaRefUse(f.channels);
@@ -2061,6 +2410,12 @@ function alsaOnText(text) {
       setAlsaStat(`录音中 —— ${alsaChans}ch @ ${alsaRate}Hz`);
     } else if (msg.event === 'recording_stopped') {
       setAlsaStat('录音已停止', '#fbbf24');
+      // 页面还在采集却被停了（设备侧缓冲/断线/别的客户端 stop）——
+      // 以前这里就永久哑着，视频照跑所以看着像"音频没了"
+      if (alsaWantOpen) {
+        log('m', 'AlsaServer 录音被停止 —— 0.5s 后自动重新开始');
+        setTimeout(() => { if (alsaWantOpen) alsaRequestStart(); }, 500);
+      }
     } else if (msg.event === 'error') {
       const d = msg.data || {};
       setAlsaStat(`错误 ${d.code}：${d.message || ''}`, '#fca5a5');
@@ -2069,9 +2424,117 @@ function alsaOnText(text) {
   }
 }
 
+/** 给 AlsaServer 发 start：首次连接、掉线重连、录音被停后都走这里。 */
+function alsaRequestStart() {
+  const ws = alsaWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({
+      id: Date.now(), cmd: 'start',
+      params: {
+        channels: 8, sampleRate: 16000, periodSize: 1024, periodCount: 8,
+        format: 0,
+        // 所有客户端断开就停 —— 免得页关了设备还在录
+        autoStopWhenAllClientsLeave: true,
+      },
+    }));
+  } catch (e) {
+    log('e', 'AlsaServer start 发送失败：' + e.message);
+  }
+}
+
+/** 断流处排空缓冲：半块拼上断点之后的字节 = 时间轴悄悄错位（AEC 跟着废）。 */
+function alsaClearPending() {
+  const had = alsaPending.length;
+  alsaPending = new Float32Array(0);
+  alsaPendingRef = new Float32Array(0);
+  alsaPendingP8 = new Uint8Array(0);
+  // 时间戳表也清掉：断流前后的设备时刻跨了未知间隔，留着会把
+  // alsaPush 的"跳变外推"带歪（宁可让前几帧退回原始戳）。
+  alsaTsMap = [];
+  alsaLastSeq = -1;
+  if (had) log('m', `AlsaServer 断流：丢弃未发完的 ${had} 采样`);
+}
+
+/** 排一次重连（带退避）。重复调用只排一次，避免 watchdog 连发。 */
+function alsaScheduleReconnect(why) {
+  if (!alsaWantOpen) return;
+  const ws = alsaWs;
+  if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
+    try { ws.close(); } catch (e) { /* ignore */ }
+  }
+  if (alsaReconnectTimer) return;
+  alsaReconnectN += 1;
+  // 1s → 2s → 4s → 8s 封顶：服务器重启时能立刻接上，真没数据时又不会刷屏
+  const delay = Math.min(8000, 1000 * Math.pow(2, Math.min(alsaReconnectN - 1, 3)));
+  setAlsaStat(`${why} —— ${(delay / 1000).toFixed(0)}s 后重连（第 ${alsaReconnectN} 次）`,
+              '#fca5a5');
+  log('e', `⚠️ AlsaServer ${why}；${(delay / 1000).toFixed(0)}s 后自动重连`
+         + `（第 ${alsaReconnectN} 次）`);
+  alsaReconnectTimer = setTimeout(() => {
+    alsaReconnectTimer = null;
+    if (!alsaWantOpen) return;
+    alsaOpenWs();
+  }, delay);
+}
+
+/** 建一条新的 ALSA WebSocket（onclose 自动排重连）。 */
+function alsaOpenWs() {
+  const url = alsaCurrentUrl || 'ws://127.0.0.1:38888';
+  setAlsaStat(alsaReconnectN ? `重连中…（第 ${alsaReconnectN} 次）` : '连接中…', '#fbbf24');
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    setAlsaStat('WebSocket 创建失败：' + e.message, '#fca5a5');
+    alsaScheduleReconnect('WebSocket 创建失败');
+    return;
+  }
+  alsaWs = ws;
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    setAlsaStat('已连接，请求开始录音…', '#fbbf24');
+    alsaLastFrameT = Date.now();
+    alsaRequestStart();
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') alsaOnText(ev.data);
+    else alsaOnBinary(ev.data);
+  };
+  ws.onerror = () => {
+    setAlsaStat('连接错误 —— 检查 AlsaServer 是否在跑、地址与端口', '#fca5a5');
+  };
+  ws.onclose = () => {
+    if (alsaWs === ws) alsaWs = null;
+    if (alsaWantOpen) alsaScheduleReconnect('WebSocket 已断开');
+    else setAlsaStat('已断开', '#fbbf24');
+  };
+}
+
+/** 2s 一拍：连接掉了 / 开着却 5s 没帧 —— 都当成"音频哑了"，重连自愈。 */
+function alsaStartWatchdog() {
+  if (alsaWatchdogTimer) clearInterval(alsaWatchdogTimer);
+  alsaWatchdogTimer = setInterval(() => {
+    if (!alsaWantOpen) return;
+    const ws = alsaWs;
+    if (!ws) { alsaScheduleReconnect('连接已断开'); return; }
+    if (ws.readyState === WebSocket.CONNECTING) return;
+    if (ws.readyState !== WebSocket.OPEN) { alsaScheduleReconnect('连接异常'); return; }
+    const silent = Date.now() - (alsaLastFrameT || 0);
+    if (silent > 5000) {
+      alsaScheduleReconnect(`已 ${(silent / 1000).toFixed(0)}s 没有音频帧`);
+    }
+  }, 2000);
+}
+
 function startAlsaSource() {
   const urlEl = $('alsaUrl');
   const url = (urlEl && urlEl.value.trim()) || 'ws://127.0.0.1:38888';
+  alsaCurrentUrl = url;
+  alsaWantOpen = true;
+  alsaReconnectN = 0;
+  if (alsaReconnectTimer) { clearTimeout(alsaReconnectTimer); alsaReconnectTimer = null; }
+  alsaLastFrameT = Date.now();
   alsaSamplesSeen = 0;
   alsaPending = new Float32Array(0);
   alsaPendingRef = new Float32Array(0);
@@ -2085,6 +2548,8 @@ function startAlsaSource() {
   alsaLastSeq = -1;
   alsaLastRxLag = 0;
   alsaSel = null;
+  alsaRefPeak = [0, 0];
+  alsaRefSel = null;
   alsaCalib = null; alsaCalibN = 0; alsaCalibDone = false;
   alsaCtxAnchor = null;
   alsaSkewMs = 0;
@@ -2101,35 +2566,8 @@ function startAlsaSource() {
     log('m', `mic 用「${selectedAlsaChannel()}」模式；8 通道设备的 `
            + `AEC farend 仍固定取末两路 ch${ALSA_REF_CHS.join('/')}（回采）`);
   }
-  try {
-    alsaWs = new WebSocket(url);
-  } catch (e) {
-    setAlsaStat('WebSocket 创建失败：' + e.message, '#fca5a5');
-    return;
-  }
-  alsaWs.binaryType = 'arraybuffer';
-  alsaWs.onopen = () => {
-    setAlsaStat('已连接，请求开始录音…', '#fbbf24');
-    alsaWs.send(JSON.stringify({
-      id: Date.now(), cmd: 'start',
-      params: {
-        channels: 8, sampleRate: 16000, periodSize: 1024, periodCount: 8,
-        format: 0,
-        // 所有客户端断开就停 —— 免得页关了设备还在录
-        autoStopWhenAllClientsLeave: true,
-      },
-    }));
-  };
-  alsaWs.onmessage = (ev) => {
-    if (typeof ev.data === 'string') alsaOnText(ev.data);
-    else alsaOnBinary(ev.data);
-  };
-  alsaWs.onerror = () => {
-    setAlsaStat('连接错误 —— 检查 AlsaServer 是否在跑、地址与端口', '#fca5a5');
-  };
-  alsaWs.onclose = () => {
-    setAlsaStat('已断开', '#fbbf24');
-  };
+  alsaOpenWs();
+  alsaStartWatchdog();
 
   // 自检：3s 内一个 1600 采样块都没发出去 = 音频链路没通
   setTimeout(() => {
@@ -2144,6 +2582,11 @@ function startAlsaSource() {
 }
 
 function stopAlsaSource() {
+  // 先摘掉"想连着"的旗子：否则 ws.close 的 onclose 会排一次重连
+  alsaWantOpen = false;
+  if (alsaReconnectTimer) { clearTimeout(alsaReconnectTimer); alsaReconnectTimer = null; }
+  if (alsaWatchdogTimer) { clearInterval(alsaWatchdogTimer); alsaWatchdogTimer = null; }
+  alsaReconnectN = 0;
   const ws = alsaWs;
   alsaWs = null;
   if (ws) {
@@ -2154,8 +2597,13 @@ function stopAlsaSource() {
     } catch (e) { /* ignore */ }
     try { ws.close(); } catch (e) { /* ignore */ }
   }
+  // 停止时把三路待切缓冲**一起**清 —— 只清 mic 不清 ref 会留下长度对不上
+  // 的残块，下一次采集的头几秒 ref 会被整段丢弃（AEC 退化成无参考）
   alsaPending = new Float32Array(0);
+  alsaPendingRef = new Float32Array(0);
   alsaPendingP8 = new Uint8Array(0);
+  alsaTsMap = [];
+  alsaLastSeq = -1;
   setAlsaStat('已停止', '#888');
 }
 
@@ -2252,10 +2700,17 @@ function drawFace(m) {
  *
  *  ⚠️ 只翻 180°：90↔270 / 0↔180 的**输出尺寸完全相同**，所以服务端那套
  *     "首帧定 src_w/src_h" 的坐标系不会失效（尺寸一变就再也没脸了）。
- *  误判的代价只是画面上下颠倒一次，用户手动改回即可，框依然对。
+ *
+ *  ⚠️ **默认关闭**（页面复选框 `camAutoRot`）。2026-11-21 AGV 事故：
+ *     人正对着镜头、脸占了大半个画面，检出率却是 0（另说：画面还被驱动
+ *     拉成了 16:9），于是这条启发式把本来就是正的画面翻了 180°，还写进
+ *     localStorage —— 之后每一场都倒着，用户看到的正是「前 2s 是正的，
+ *     然后自己翻过去」。**检不到脸 ≠ 角度反了**，只有确认相机装反的设备
+ *     才开；而且开着的时候也只翻一次、只改本次会话的锁定量。
  */
 function maybeAutoRotate(m) {
   if (_rotAutoDone || !_lockedFrame) return;
+  if (!camAutoRotEnabled()) { _rotAutoDone = true; return; }
   if (!_sessionStartedAt || Date.now() - _sessionStartedAt > 6000) {
     _rotAutoDone = true;
     return;
@@ -2272,12 +2727,17 @@ function maybeAutoRotate(m) {
   const L = _lockedFrame;
   const alt = (L.rot + 180) % 360;
   log('m', `角度自动纠偏：${L.rot}° → ${alt}°（图像尺寸不变 `
-         + `${L.outW}×${L.outH}，服务端坐标系不受影响）`);
+         + `${L.outW}×${L.outH}，服务端坐标系不受影响）—— `
+         + '若画面本来是正的，把「自动纠偏」关掉再重开一场');
   L.rot = alt;
   const sel = $('camRotate');
   if (sel) {
     sel.value = String(alt);
-    try { localStorage.setItem(CAM_ROT_KEY, sel.value); } catch (e) { /* ignore */ }
+    try {
+      localStorage.setItem(CAM_ROT_KEY, sel.value);
+      // 打标记：这条是**猜**出来的，下次加载页面时可以安全清掉
+      localStorage.setItem(CAM_ROT_AUTO_KEY, '1');
+    } catch (e) { /* ignore */ }
   }
   syncPreviewMode(alt);
 }
@@ -2543,6 +3003,10 @@ initAecMode();
 initAdvParams();
 initAudioSource();
 initCamRotate();
+initCamAspect();
+initCamFix();
+initCamSqueeze();
+initCamAutoRot();
 window.addEventListener('resize', () => { applyStageAspect(); });
 log('k', `就绪。当前回声消除模式：${selectedAecMode()}`
        + `（选算法服务请外放，别戴耳机）`);
