@@ -1,7 +1,12 @@
 #!/bin/bash
-# 105 生产编排：每会话进程内 IC + 独立 Agent gRPC。
+# 106 AGV 编排（移动小车）：每会话进程内 IC + 独立 Agent gRPC。
 #
-# 从哪个目录运行都可以；ORCH_PORT=8101 可启动影子实例。
+# 与大屏那套（run_orch_screen.sh）的区别只有三处：
+#   ① 人脸服务走 106:8769（AGV 专用实例，同样是 8PCM 门控变体）
+#   ② Agent 用 103:50051（大屏用 102:50051）
+#   ③ 端口 / 转储 / 日志 / 延迟记录全部独立，两套可同机并行
+#
+# 从哪个目录运行都可以；默认端口 8103。
 # 更新代码后需重启服务；正在运行的进程不会自动重新导入。
 # 重启时按监听端口确认 PID，再 kill -TERM <PID>；勿用 pkill -f 匹配共享命令行。
 # IC 固定使用本仓库 vendor/interactioncore，不再启动独立 IC 服务。
@@ -11,9 +16,9 @@ SHARED=/data/megastore/Projects/DuJing/code
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-export ORCH_PY="${ORCH_PY:-/home/dujing/miniconda3/envs/orch105/bin/python}"
-if ! command -v "$ORCH_PY" >/dev/null 2>&1; then
-  echo "找不到 python: $ORCH_PY（可用 ORCH_PY=... 覆盖）" >&2
+PY="${ORCH_PY:-/home/dujing/miniconda3/envs/py310/bin/python}"
+if ! command -v "$PY" >/dev/null 2>&1; then
+  echo "找不到 python: $PY（可用 ORCH_PY=... 覆盖）" >&2
   exit 1
 fi
 if [ ! -f "$REPO/vendor/interactioncore/interaction/runtime.py" ]; then
@@ -24,23 +29,24 @@ export PYTHONPATH="$REPO/vendor/interactioncore:$REPO${PYTHONPATH:+:$PYTHONPATH}
 # ⚠️ 环境里若装着旧的 editable `interaction`（老部署常见，指向共享树），
 #    它的 `__editable__` finder 位于 sys.meta_path，**优先于**上面的
 #    PYTHONPATH —— 不卸掉会静默跑成旧 IC。这里先拦下来。
-IC_ORIGIN="$("$ORCH_PY" -c "import importlib.util as u; s=u.find_spec('interaction'); print(s.origin if s else '')" 2>/dev/null || true)"
+IC_ORIGIN="$("$PY" -c "import importlib.util as u; s=u.find_spec('interaction'); print(s.origin if s else '')" 2>/dev/null || true)"
 case "$IC_ORIGIN" in
   "$REPO/vendor/interactioncore"/*|"") ;;
   *)
     echo "⚠️ 环境里有旧的 interaction 安装：$IC_ORIGIN" >&2
     echo "   它会盖过 $REPO/vendor/interactioncore；请先执行：" >&2
-    echo "   $ORCH_PY -m pip uninstall -y interaction" >&2
+    echo "   $PY -m pip uninstall -y interaction" >&2
     exit 1
     ;;
 esac
-PORT="${ORCH_PORT:-8100}"
+# 8100/8101 = 大屏那套；8102 = 纯语音 omni-llm-server。AGV 用 8103。
+PORT="${ORCH_PORT:-8103}"
 
 # AgentService/Interact 是唯一 Agent 通道；每路会话建立独立双向 RPC。
 # 与旧 IC gRPC 的 :50051 不同，这个端口现在属于独立 Agent 服务。
 export ORCH_IC_MODE=inprocess
 export ORCH_AGENT_GRPC="${ORCH_AGENT_GRPC:-192.168.89.103:50051}"
-export ORCH_OMNI_URL="${ORCH_OMNI_URL:-wss://192.168.89.106:8006/v1/realtime?mode=video}"
+export ORCH_OMNI_URL="${ORCH_OMNI_URL:-wss://127.0.0.1:8006/v1/realtime?mode=video}"
 
 # P05 barge 状态机的打断判据由 DecisionProbe 提供。
 # DECISION_BASE_URL 未设时使用 IC 包默认 http://192.168.89.101:8094。
@@ -51,16 +57,27 @@ export ORCH_TTS_PAUSE_FADE_MS="${ORCH_TTS_PAUSE_FADE_MS:-1000}"
 export ORCH_TTS_RESUME_FADE_MS="${ORCH_TTS_RESUME_FADE_MS:-300}"
 
 # 人脸走按 session 隔离的远端服务，避免本地 .so 的进程级状态串扰。
-# 105/106 共用 106:8767 的服务额度；超时或额度打满会丢帧。
+# AGV 用 106:8769（专用实例），大屏用 8768；两个实例的 build 和
+# 录音目录各自独立（8769 的录音落 …/106-agv-debug/recordings）。
 # 必须用 "-" 保留显式空值；ORCH_FACE_SERVICE_URL= 才会回到本地 .so。
-# 105 当前没有可用本地 .so；置空前还需 ORCH_ENABLE_FACE=0，避免误以为能回退。
-# 106 的本地 .so 退路仅适合单会话，见 run_orch_106.sh。
+# 本地 .so 仅适合单会话；需要时同时指定 ORCH_FACE_DB / ORCH_FACE_MODELS。
 export ORCH_ENABLE_FACE="${ORCH_ENABLE_FACE:-1}"
-export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8767}"
+# 默认走 8769（8PCM 门控变体，health 里 audio_gate=true）：下面
+# ORCH_FACE_PCM8 也默认为 1，两者必须配套 —— 8767 不看 PCM，发过去
+# 会被忽略并告警。要回 8767 请同时显式设 ORCH_FACE_PCM8=0。
+export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8769}"
 export ORCH_FACE_SERVICE_TIMEOUT_S="${ORCH_FACE_SERVICE_TIMEOUT_S:-2.0}"
+# 8PCM 门控（8769 变体）：每次 detect 必须带客户端送来的 8 声道 PCM。
+# 客户端音频是 100ms 一块，但**不能**因此把 detect 也压到 10Hz —— 编排
+# 每帧从缓冲里切 40ms（640 采样）发一次，视频 25fps ⇒ 人脸 25Hz，
+# 同时保持「相邻 PCM 首尾相接」。开的时候 URL 必须指 8769（本脚本默认）。
+#   8767 = 只看图片帧；8768/8769 = 图片 + 连续 8 声道 PCM 门控。
+# ⚠️ 不设这一项时代码默认是 **关**（空字符串 ≠ 1），8769 会因缺 PCM 丢帧。
+export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-1}"
 export G1_FACE_DEBUG="${G1_FACE_DEBUG:-0}"
 
 # 算法 AEC 的 D 必须按设备实测；250ms 只是占位，默认仍为浏览器 AEC。
+# AGV 设备首次接入后会自己测出 D 并写进下面的独立延迟记录文件。
 export ORCH_AEC_DEFAULT_DELAY_MS="${ORCH_AEC_DEFAULT_DELAY_MS:-250}"
 # ASR 新语音感知（语种/情绪/事件/噪声/交叠/SNR）总开关。
 # 0 = 服务端不跑感知推理，state 回到原来的 5 个基础字段（省算力）。
@@ -76,8 +93,6 @@ export ORCH_OMNI_DESCRIBE="${ORCH_OMNI_DESCRIBE:-1}"
 #   1        = 调；schema §3 的枚举槽位全部由它答（独立 1s 节拍），
 #              文本只出两行描述。见下方 ORCH_TEXT_DESC_ONLY。
 # 打开前先确认那边确实活着：curl -s http://<host>:22520/health
-# ⚠️ 105 上跑编排时 state head 在 106 ⇒ 必须写宿主机地址
-#    ORCH_STATE_URL=http://192.168.89.106:22520（不是 localhost）。
 export ORCH_STATE_HEAD="${ORCH_STATE_HEAD:-0}"
 # desc-only 模式下文本只是"人 / 环境"两行，10s 心跳足够；没开
 # state head 时保持 1s（老行为：文本自己答全量 8 键）。
@@ -126,11 +141,15 @@ export ORCH_OMNI_DESC_ONLY_MAX_NEW_TOKENS="${ORCH_OMNI_DESC_ONLY_MAX_NEW_TOKENS:
 # ⚠️ 必须与 state head 容器一致（不一致 = 有槽位没人答）。
 export ORCH_STATE_SLOTS="${ORCH_STATE_SLOTS:-}"
 
-# 保留各机现有日志与音视频排障素材的默认目录。
+# ---- 与大屏分开的落盘位置 ----------------------------------------------
+# 音频/视频转储各用一个子目录：大屏 = orchdump/s，AGV = orchdump/agv/s。
+# 延迟记录也必须分开：DelayStore 是启动时整份读入、每次整份写回，两个
+# 进程共用一个文件会互相覆盖对方新测到的 D（按 client_key 分键只在
+# 同一个进程内有效）。
 export ORCH_LOG_LEVEL="${ORCH_LOG_LEVEL:-info}"
-export ORCH_DUMP_AUDIO="${ORCH_DUMP_AUDIO:-$SHARED/orch-dumps/105/s}"
-export ORCH_LOG_FILE="${ORCH_LOG_FILE:-$SHARED/orch-dumps/105/orch105.log}"
-LOG_FILE="$ORCH_LOG_FILE"
+export ORCH_DUMP_AUDIO="${ORCH_DUMP_AUDIO:-$SHARED/orchdump/agv/s}"
+export ORCH_DELAY_STORE="${ORCH_DELAY_STORE:-$SHARED/orchdump/agv/delay.json}"
+LOG_FILE="${ORCH_LOG_FILE:-$REPO/orch106-agv-$PORT.log}"
 mkdir -p "$(dirname "$LOG_FILE")"
 exec >>"$LOG_FILE" 2>&1
 echo "=== $(date "+%F %T") 启动（pid $$，port $PORT）—— 日志 $LOG_FILE ===" >&2
@@ -144,13 +163,14 @@ else
   echo "⚠️ 未找到证书（$SSL_CERT）—— 将以 HTTP 启动，别的机器访问时采不到音视频" >&2
 fi
 
-echo "105 编排：IC = 进程内 vendor/interactioncore（每会话一份 Engine）" >&2
+echo "106 AGV 编排：IC = 进程内 vendor/interactioncore（每会话一份 Engine）" >&2
 echo "  端口            = $PORT" >&2
 echo "  Agent gRPC      = $ORCH_AGENT_GRPC（每会话独立 Interact）" >&2
 echo "  Omni            = $ORCH_OMNI_URL" >&2
-echo "  人脸            = ${ORCH_FACE_SERVICE_URL:-本地 .so（仅单会话）}" >&2
-echo "  python          = $ORCH_PY" >&2
+echo "  人脸            = ${ORCH_FACE_SERVICE_URL:-本地 .so（仅单会话）}（8PCM = $ORCH_FACE_PCM8）" >&2
+echo "  python          = $PY" >&2
 echo "  音视频转储      = $ORCH_DUMP_AUDIO" >&2
+echo "  延迟记录        = $ORCH_DELAY_STORE" >&2
 echo "  Omni 视觉       = $ORCH_OMNI_VISION（0=不发视频帧，音频照旧）" >&2
 echo "  VLM 描述        = $ORCH_OMNI_DESCRIBE（0=关，omni 当对话方）" >&2
 echo "  描述阶段        = 起点 full + 每轮 turn，AgentAction.vlm 单独传递" >&2
@@ -168,7 +188,7 @@ echo "  暂停/续播渐变   = 淡出 ${ORCH_TTS_PAUSE_FADE_MS}ms / 淡入 ${OR
 echo "  打断探针        = $ORCH_IC_DECISION_PROBE" >&2
 echo "  HTTPS 证书      = $SSL_CERT" >&2
 
-exec "$ORCH_PY" -u -m orchestrator.main \
+exec "$PY" -u -m orchestrator.main \
   --host "${ORCH_HOST:-0.0.0.0}" --port "$PORT" \
   --downstream-mode "${ORCH_DOWNSTREAM_MODE:-omni}" \
   --log-level "$ORCH_LOG_LEVEL" "${SSL_ARGS[@]}"
