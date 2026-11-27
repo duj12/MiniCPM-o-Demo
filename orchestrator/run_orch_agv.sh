@@ -2,7 +2,7 @@
 # 106 AGV 编排（移动小车）：每会话进程内 IC + 独立 Agent gRPC。
 #
 # 与大屏那套（run_orch_screen.sh）的区别只有三处：
-#   ① 人脸服务走 106:8769（AGV 专用实例，同样是 8PCM 门控变体）
+#   ① 人脸服务走 106:8773（AGV 专用 CAST-ASD 实例，音频走 WAV）
 #   ② Agent 用 103:50051（大屏用 102:50051）
 #   ③ 端口 / 转储 / 日志 / 延迟记录全部独立，两套可同机并行
 #
@@ -57,23 +57,25 @@ export ORCH_TTS_PAUSE_FADE_MS="${ORCH_TTS_PAUSE_FADE_MS:-1000}"
 export ORCH_TTS_RESUME_FADE_MS="${ORCH_TTS_RESUME_FADE_MS:-300}"
 
 # 人脸走按 session 隔离的远端服务，避免本地 .so 的进程级状态串扰。
-# AGV 用 106:8769（专用实例），大屏用 8768；两个实例的 build 和
-# 录音目录各自独立（8769 的录音落 …/106-agv-debug/recordings）。
+# AGV 用 106:8773（CAST-ASD，speaking_contract=joint-v1），大屏仍是 8768。
 # 必须用 "-" 保留显式空值；ORCH_FACE_SERVICE_URL= 才会回到本地 .so。
 # 本地 .so 仅适合单会话；需要时同时指定 ORCH_FACE_DB / ORCH_FACE_MODELS。
 export ORCH_ENABLE_FACE="${ORCH_ENABLE_FACE:-1}"
-# 默认走 8769（8PCM 门控变体，health 里 audio_gate=true）：下面
-# ORCH_FACE_PCM8 也默认为 1，两者必须配套 —— 8767 不看 PCM，发过去
-# 会被忽略并告警。要回 8767 请同时显式设 ORCH_FACE_PCM8=0。
-export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8769}"
+# 8773 的音频输入是 **wav_base64 + wav_timestamp_us**（40ms 单声道 WAV），
+# 不再是 8 声道裸 PCM。编排喂它的是 **AEC 之后**的音频 —— 播报回声已被
+# 消掉，唇动不会被 TTS 误触发。
+#   回滚：ORCH_FACE_SERVICE_URL=http://192.168.89.106:8769 \
+#         ORCH_FACE_AUDIO=pcm8 ORCH_FACE_PCM8=1
+export ORCH_FACE_SERVICE_URL="${ORCH_FACE_SERVICE_URL-http://192.168.89.106:8773}"
 export ORCH_FACE_SERVICE_TIMEOUT_S="${ORCH_FACE_SERVICE_TIMEOUT_S:-2.0}"
-# 8PCM 门控（8769 变体）：每次 detect 必须带客户端送来的 8 声道 PCM。
-# 客户端音频是 100ms 一块，但**不能**因此把 detect 也压到 10Hz —— 编排
-# 每帧从缓冲里切 40ms（640 采样）发一次，视频 25fps ⇒ 人脸 25Hz，
-# 同时保持「相邻 PCM 首尾相接」。开的时候 URL 必须指 8769（本脚本默认）。
-#   8767 = 只看图片帧；8768/8769 = 图片 + 连续 8 声道 PCM 门控。
-# ⚠️ 不设这一项时代码默认是 **关**（空字符串 ≠ 1），8769 会因缺 PCM 丢帧。
-export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-1}"
+# pcm8 / wav / none（缺省由 ORCH_FACE_PCM8 推导，见 config.face_audio）。
+export ORCH_FACE_AUDIO="${ORCH_FACE_AUDIO:-wav}"
+# wav 模式下 AEC 断流时的回退：silence = 补静音保持 25Hz（人脸/身份仍
+# 工作，speaking=false）；none = 停止发帧。mic 回退会带回 TTS 回声。
+export ORCH_FACE_AUDIO_FALLBACK="${ORCH_FACE_AUDIO_FALLBACK:-silence}"
+# 8PCM 门控（8768/8769）：wav 模式下**关**。录制仍由 ORCH_DUMP_PCM8 单独
+# 决定要不要客户端送 8ch（dump_pcm8 默认 1），两者互不影响。
+export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-0}"
 export G1_FACE_DEBUG="${G1_FACE_DEBUG:-0}"
 
 # 算法 AEC 的 D 必须按设备实测；250ms 只是占位，默认仍为浏览器 AEC。
@@ -82,6 +84,13 @@ export ORCH_AEC_DEFAULT_DELAY_MS="${ORCH_AEC_DEFAULT_DELAY_MS:-250}"
 # ASR 新语音感知（语种/情绪/事件/噪声/交叠/SNR）总开关。
 # 0 = 服务端不跑感知推理，state 回到原来的 5 个基础字段（省算力）。
 export ORCH_ASR_PERCEPTION="${ORCH_ASR_PERCEPTION:-1}"
+# snr_db / 突发噪声改由 **AEC 服务在原始近端上** 计算（ASR 吃的是降噪后
+# 音频，真实噪声已被抹掉）：
+#   off    = 不向 AEC 开感知，继续用 ASR 的值（改动前行为）；
+#   shadow = 照常查询并打对照日志，不覆盖（灰度观察）；
+#   apply  = 用 AEC 的值覆盖 ASR 的（默认）。
+# 出现「正常说话反复请再说」⇒ 设 shadow 重启即可秒级退回。
+export ORCH_AEC_PERCEPTION="${ORCH_AEC_PERCEPTION:-apply}"
 # 视觉对 Omni 的开关（1=按 1s 推帧，0=**一个视频帧都不发**给 Omni）。
 # 纯语音策略设 0：音频照旧推给 Omni（仍可当听觉理解方），只是不发视频。
 # ⚠️ 与 ORCH_OMNI_DESCRIBE=1 冲突：不发帧 ⇒ 帧新鲜度闸永久压住描述。
@@ -167,7 +176,7 @@ echo "106 AGV 编排：IC = 进程内 vendor/interactioncore（每会话一份 E
 echo "  端口            = $PORT" >&2
 echo "  Agent gRPC      = $ORCH_AGENT_GRPC（每会话独立 Interact）" >&2
 echo "  Omni            = $ORCH_OMNI_URL" >&2
-echo "  人脸            = ${ORCH_FACE_SERVICE_URL:-本地 .so（仅单会话）}（8PCM = $ORCH_FACE_PCM8）" >&2
+echo "  人脸            = ${ORCH_FACE_SERVICE_URL:-本地 .so（仅单会话）}（音频 = $ORCH_FACE_AUDIO，回退 = $ORCH_FACE_AUDIO_FALLBACK）" >&2
 echo "  python          = $PY" >&2
 echo "  音视频转储      = $ORCH_DUMP_AUDIO" >&2
 echo "  延迟记录        = $ORCH_DELAY_STORE" >&2
@@ -177,6 +186,7 @@ echo "  描述阶段        = 起点 full + 每轮 turn，AgentAction.vlm 单独
 if [ "$ORCH_OMNI_DELTA_ALWAYS" = "0" ]; then _ALWAYS_TXT="仅静默时"; else _ALWAYS_TXT="不看语音活动"; fi
 echo "  描述定时触发    = 每 ${ORCH_OMNI_DELTA_INTERVAL_S}s（${_ALWAYS_TXT}）+ 断句点各一次" >&2
 echo "  ASR 感知        = $ORCH_ASR_PERCEPTION（0=只出基础 5 键）" >&2
+echo "  AEC 感知        = $ORCH_AEC_PERCEPTION（snr/突发噪声来源：off=AEC 关 / shadow=只记日志 / apply=覆盖 ASR）" >&2
 if [ "$ORCH_STATE_HEAD" = "1" ]; then
   echo "  state head      = $ORCH_STATE_URL（超时 ${ORCH_STATE_TIMEOUT_S}s，${ORCH_STATE_N_FRAMES} 帧，节拍 ${ORCH_STATE_INTERVAL_S}s，stage=$ORCH_STATE_STAGE）" >&2
   echo "  E2 槽位白名单   = ${ORCH_STATE_SLOTS:-（空 = 全量 16 题）}" >&2

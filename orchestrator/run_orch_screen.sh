@@ -73,6 +73,9 @@ export ORCH_AEC_DEFAULT_DELAY_MS="${ORCH_AEC_DEFAULT_DELAY_MS:-250}"
 # ASR 新语音感知（语种/情绪/事件/噪声/交叠/SNR）总开关。
 # 0 = 服务端不跑感知推理，state 回到原来的 5 个基础字段（省算力）。
 export ORCH_ASR_PERCEPTION="${ORCH_ASR_PERCEPTION:-1}"
+# snr_db / 突发噪声改由 AEC 服务在原始近端上算（off / shadow / apply，
+# 见 config.aec_perception）。大屏链路同样受益，但保留 shadow 灰度。
+export ORCH_AEC_PERCEPTION="${ORCH_AEC_PERCEPTION:-apply}"
 # 视觉对 Omni 的开关（1=按 1s 推帧，0=**一个视频帧都不发**给 Omni）。
 # 纯语音策略设 0：音频照旧推给 Omni（仍可当听觉理解方），只是不发视频。
 # ⚠️ 与 ORCH_OMNI_DESCRIBE=1 冲突：不发帧 ⇒ 帧新鲜度闸永久压住描述。
@@ -162,6 +165,7 @@ echo "  描述阶段        = 起点 full + 每轮 turn，AgentAction.vlm 单独
 if [ "$ORCH_OMNI_DELTA_ALWAYS" = "0" ]; then _ALWAYS_TXT="仅静默时"; else _ALWAYS_TXT="不看语音活动"; fi
 echo "  描述定时触发    = 每 ${ORCH_OMNI_DELTA_INTERVAL_S}s（${_ALWAYS_TXT}）+ 断句点各一次" >&2
 echo "  ASR 感知        = $ORCH_ASR_PERCEPTION（0=只出基础 5 键）" >&2
+echo "  AEC 感知        = $ORCH_AEC_PERCEPTION（snr/突发噪声：off/shadow/apply）" >&2
 if [ "$ORCH_STATE_HEAD" = "1" ]; then
   echo "  state head      = $ORCH_STATE_URL（超时 ${ORCH_STATE_TIMEOUT_S}s，${ORCH_STATE_N_FRAMES} 帧，节拍 ${ORCH_STATE_INTERVAL_S}s，stage=$ORCH_STATE_STAGE）" >&2
   echo "  E2 槽位白名单   = ${ORCH_STATE_SLOTS:-（空 = 全量 16 题）}" >&2

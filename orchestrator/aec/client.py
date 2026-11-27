@@ -30,7 +30,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 
@@ -100,6 +100,14 @@ DEFAULT_CHUNK = 1600  # 100ms —— 官方客户端 main() 里硬编码的值
 WS_MAX_SIZE = 64 * 1024 * 1024
 
 
+class _HelloRejected(RuntimeError):
+    """hello 被服务端拒绝（带感知 option 的老服务 / 协议不匹配）。"""
+
+    def __init__(self, msg: Any) -> None:
+        super().__init__(repr(msg))
+        self.msg = msg
+
+
 class AecClient:
     """一路 AEC 会话。**不是线程安全的**，请在单个 asyncio loop 里用。
 
@@ -114,12 +122,17 @@ class AecClient:
 
     def __init__(self, url: str, connection_id: str = "orchestrator",
                  enable_se: bool = True, enable_aec: bool = True,
-                 max_chunk: int = DEFAULT_CHUNK) -> None:
+                 max_chunk: int = DEFAULT_CHUNK,
+                 enable_perception: bool = False) -> None:
         self.url = url
         self.connection_id = connection_id
         self.enable_se = enable_se
         self.enable_aec = enable_aec
         self.max_chunk = max_chunk
+        #: 请求打开 ``enable_perception``（协议支持就用，老服务拒绝会自动降级）
+        self.enable_perception = enable_perception
+        #: **实际生效**的感知开关 —— 服务端接受 hello 才为 True
+        self.perception_enabled = False
 
         self.ws = None
         self.ready = False
@@ -129,6 +142,14 @@ class AecClient:
         # stream_end 后置 _stream_ended（drain 轮询它来判断尾部是否收全）
         self._drained = False
         self._stream_ended = False
+
+        # 并发 send 保护：push（音频任务）与 query_perception（感知任务）
+        # 从不同协程发同一连接。websockets 只保证单个 send 不交错，不保证
+        # 两次 send **之间**的顺序，且 _is_start_pending 的翻转也得原子。
+        self._send_lock: Optional[asyncio.Lock] = None
+        # 感知查询：request_id → future（recv_loop 里完成）
+        self._perc_futs: Dict[str, "asyncio.Future[Optional[dict]]"] = {}
+        self._perc_seq = 0
 
         # 统计
         self.chunks_sent = 0
@@ -142,30 +163,78 @@ class AecClient:
     # ------------------------------------------------------------------ #
 
     async def connect(self, timeout: float = 20.0) -> dict:
-        """建连并完成 hello/ready 握手。返回 ready 消息。"""
+        """建连并完成 hello/ready 握手。返回 ready 消息。
+
+        打开了 ``enable_perception`` 时，若服务端是**不认这个 option 的老版**
+        （回 ``unsupported_pipeline`` 或直接关连接），自动**重连一次**、这次不带
+        该 option —— 感知是附加能力，不能因为它导致整条 AEC 起不来。
+        """
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
         self.ws = await websockets.connect(self.url, max_size=WS_MAX_SIZE)
+        try:
+            ready = await self._hello(timeout, self.enable_perception)
+        except _HelloRejected as rej:
+            if not self.enable_perception:
+                raise RuntimeError(f"AEC 服务拒绝 hello: {rej.msg!r}") from None
+            logger.warning(
+                "AEC 服务不支持 enable_perception（%r）—— 重连一次、关闭感知，"
+                "AEC 主链路照常", rej.msg)
+            await self._hard_close()
+            self.ws = await websockets.connect(self.url, max_size=WS_MAX_SIZE)
+            try:
+                ready = await self._hello(timeout, False)
+            except _HelloRejected as rej2:
+                raise RuntimeError(f"AEC 服务拒绝 hello: {rej2.msg!r}") from None
+            self.enable_perception = False
+            self.perception_enabled = False
+        self.ready = True
+        self._t_start = time.perf_counter()
+        logger.info("AEC 已连接: %s (connection_id=%s, perception=%s)", self.url,
+                    ready.get("connection_id"), self.perception_enabled)
+        return ready
+
+    async def _hello(self, timeout: float, with_perception: bool) -> dict:
+        """发 hello 并等 ready。被拒时抛 ``_HelloRejected``。"""
+        options = {
+            "enable_speech_enhancement": self.enable_se,
+            "enable_aec": self.enable_aec,
+            "enable_speech_separation": False,
+        }
+        if with_perception:
+            options["enable_perception"] = True
         hello = {
             "type": "hello",
             "service": "asr_frontend",
             "connection_id": self.connection_id,
-            "options": {
-                "enable_speech_enhancement": self.enable_se,
-                "enable_aec": self.enable_aec,
-                "enable_speech_separation": False,
-            },
+            "options": options,
         }
+        assert self.ws is not None
         await self.ws.send(json.dumps(hello))
-        raw = await asyncio.wait_for(self.ws.recv(), timeout=timeout)
+        try:
+            raw = await asyncio.wait_for(self.ws.recv(), timeout=timeout)
+        except websockets.ConnectionClosed as exc:
+            # 老服务对未知 option 直接关连接（close code 多为 1003）
+            raise _HelloRejected(f"连接被关闭: {exc}") from None
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
-        ready = json.loads(raw)
+        try:
+            ready = json.loads(raw)
+        except json.JSONDecodeError:
+            raise _HelloRejected(raw[:200]) from None
         if ready.get("type") != "ready":
-            raise RuntimeError(f"AEC 服务拒绝 hello: {ready!r}")
-        self.ready = True
-        self._t_start = time.perf_counter()
-        logger.info("AEC 已连接: %s (connection_id=%s)", self.url,
-                    ready.get("connection_id"))
+            raise _HelloRejected(ready)
+        self.perception_enabled = with_perception
         return ready
+
+    async def _hard_close(self) -> None:
+        """丢弃当前连接（握手失败后的重连前清理）。"""
+        ws, self.ws = self.ws, None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------------ #
 
@@ -189,21 +258,106 @@ class AecClient:
             )
 
         slots, payload = pack_arrays([("nearend", nearend), ("farend", farend)])
-        header = {
+        frame = encode_frame({
             "type": "chunk",
             "is_start": self._is_start_pending,
             "is_end": is_end,
             "flush_buffer": flush,
             "sampling_rate": SR,
             "slots": slots,
-        }
-        await self.ws.send(encode_frame(header, payload))
-        self._is_start_pending = False
-        self.chunks_sent += 1
-        self.samples_sent += t
+        }, payload)
+        # 编帧在锁外（纯 CPU），发送与状态翻转在锁内（见 __init__ 的说明）
+        async with self._require_lock():
+            if self.ws is None:
+                raise RuntimeError("connect() 未调用")
+            await self.ws.send(frame)
+            self._is_start_pending = False
+            self.chunks_sent += 1
+            self.samples_sent += t
 
-    async def recv_loop(self, on_audio) -> None:
+    def _require_lock(self) -> "asyncio.Lock":
+        if self._send_lock is None:      # 未经 connect() 的测试直连也兜底
+            self._send_lock = asyncio.Lock()
+        return self._send_lock
+
+    async def query_perception(self, start_ms: int, end_ms: int,
+                               timeout: float = 1.0) -> Optional[dict]:
+        """查询 ``[start_ms, end_ms)`` 的感知状态（``state`` 字典）。
+
+        时间原点 = **本轮近端音频的首样本**，与我们送出的采样轴同轴
+        （AEC 样本守恒）。返回 ``None`` 表示：未开感知 / 查询失败 /
+        ``status != ok`` / ``state`` 为空 —— 调用方一律回退 ASR 的值。
+        **永不抛异常**（感知是旁路能力）。
+        """
+        if (self.ws is None or self.closed or not self.perception_enabled
+                or not (0 <= start_ms < end_ms)):
+            return None
+        self._perc_seq += 1
+        rid = f"{self.connection_id}-q{self._perc_seq}"
+        msg = {
+            "type": "get_perception_state",
+            "request_id": rid,
+            "start_time_ms": int(start_ms),
+            "end_time_ms": int(end_ms),
+        }
+        loop = asyncio.get_event_loop()
+        fut: "asyncio.Future[Optional[dict]]" = loop.create_future()
+        self._perc_futs[rid] = fut
+        try:
+            async with self._require_lock():
+                if self.ws is None:
+                    return None
+                await self.ws.send(json.dumps(msg))
+        except Exception as exc:  # noqa: BLE001
+            self._perc_futs.pop(rid, None)
+            logger.debug("AEC 感知查询发送失败: %s", exc)
+            return None
+        try:
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._perc_futs.pop(rid, None)
+            logger.debug("AEC 感知查询超时（%d-%dms）", start_ms, end_ms)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("AEC 感知查询失败: %s", exc)
+            return None
+        if not isinstance(resp, dict):
+            return None
+        status = resp.get("status")
+        if status != "ok":
+            logger.debug("AEC 感知查询 status=%r error=%r",
+                         status, resp.get("error"))
+            return None
+        state = resp.get("state")
+        return state if isinstance(state, dict) else None
+
+    def _resolve_perception(self, msg: dict) -> bool:
+        """把 ``perception_state`` 文本帧交给等待中的 future。返回是否命中。"""
+        fut = self._perc_futs.pop(str(msg.get("request_id")), None)
+        if fut is None:
+            return False
+        if not fut.done():
+            fut.set_result(msg)
+        return True
+
+    def _fail_pending_perception(self) -> None:
+        """连接/流结束时让所有等待中的查询立刻返回 None。"""
+        futs, self._perc_futs = self._perc_futs, {}
+        for fut in futs.values():
+            if not fut.done():
+                fut.set_result(None)
+
+    @property
+    def sent_ms(self) -> int:
+        """已送出的近端采样时长（毫秒）—— 也是感知查询时间轴的上界。"""
+        return int(self.samples_sent * 1000 // SR)
+
+    async def recv_loop(self, on_audio, on_perception=None) -> None:
         """接收循环。``on_audio(np.ndarray)`` 对每个输出段回调一次。
+
+        ``type == "perception_state"`` 的文本帧会先完成对应 ``query_perception``
+        的 future，再按需回调 ``on_perception(msg)``，然后 ``continue`` ——
+        **绝不能 return**：一条连接要跑整场。
 
         调用方需与发送并发（``websockets`` 同连接不能同时 send/recv 由
         不同任务驱动时的竞争——本类的 push 与 recv_loop 分属不同任务，
@@ -221,6 +375,14 @@ class AecClient:
                         self._stream_ended = True
                         logger.info("AEC: stream_end（chunks_sent=%d）", self.chunks_sent)
                         return
+                    if mtype == "perception_state":
+                        self._resolve_perception(msg)
+                        if on_perception is not None:
+                            try:
+                                on_perception(msg)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("AEC 感知回调异常: %s", exc)
+                        continue
                     if mtype == "error":
                         self.error = f"{msg.get('code')}: {msg.get('message')}"
                         logger.error("AEC 服务错误: %s", self.error)
@@ -246,6 +408,9 @@ class AecClient:
                 logger.error("AEC %s", self.error)
         except asyncio.CancelledError:
             raise
+        finally:
+            # 连接没了 —— 还在等响应的感知查询必须立刻解开，否则查询任务挂死
+            self._fail_pending_perception()
 
     # ------------------------------------------------------------------ #
 
@@ -284,6 +449,7 @@ class AecClient:
         if self.ws is None:
             return
         self.closed = True
+        self._fail_pending_perception()
         try:
             await self.ws.close()
         except Exception:  # noqa: BLE001

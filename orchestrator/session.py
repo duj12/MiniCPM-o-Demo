@@ -349,6 +349,33 @@ class OrchestratorSession:
         #: `transcript` 归零而消失），直到下一句开始才被替换。
         self._last_asr_text = ""
 
+        # ---- AEC 感知（snr_db / noise.burst 的权威来源）------------------
+        #
+        # ASR 服务吃的是**降噪后**的音频，那里算出的 SNR 天然偏乐观、突发
+        # 噪声也被 SE 抹掉。AEC 服务能在**原始近端**上算同样的两项（协议见
+        # docs/web_service_protocol.md「流中感知查询」），所以改由它提供。
+        # 三档见 config.aec_perception（off / shadow / apply）。
+        self.aec_perception_mode = str(
+            config.get("aec_perception") or "off").strip().lower()
+        if self.aec_perception_mode not in ("off", "shadow", "apply"):
+            self.aec_perception_mode = "off"
+        #: 查询游标（AEC 送样时间轴，毫秒）——**只增**，成功才推进。
+        self._perc_cursor_ms = 0
+        self._perc_win_ms = 300       # 与服务的批次阈值一致
+        self._perc_guard_ms = 400     # 300ms 批次 + 推理余量
+        #: 最近的窗口结果：{start_ms, end_ms, snr_db, burst, burst_type, gated}
+        self._perc_windows: Deque[Dict[str, Any]] = deque()
+        self._perc_fail_streak = 0
+        self._perc_stuck_since: Optional[float] = None
+        self._perc_done = 0
+        self._perc_bad = 0
+        #: 自适应噪底（dBFS）与最近 2.5s 的 100ms 块电平，用于「静音窗剔除」。
+        #: 近端没语音的窗口 SNR 天然低，直接采纳会被 IC 当成「话被噪声盖住」。
+        self._perc_noise_floor_db: Optional[float] = None
+        self._perc_rms: Deque[tuple] = deque()
+        self._perc_log_key = None
+        self._perc_logged_at = 0.0
+
         # ---- 实时 ERLE：**按每次播报独立统计** ----
         # ⚠️ 早先的实现有 bug：mic 能量只在播放窗口累加，而 AEC 输出能量
         # 无条件累加 —— 两者的门控条件不同，比值根本不是"回声消除了多少"，
@@ -413,6 +440,11 @@ class OrchestratorSession:
 
         # 原始 mic 旁路：barge-in 检测用，零额外延迟
         self._raw_recent.append(float(np.sqrt(np.mean(x ** 2))))
+        # AEC 感知的「静音窗剔除」需要原始近端的逐块电平（见 _perc_step）。
+        # 必须在 aec.push 之前记：此时 samples_sent 正好是本块在 AEC
+        # 时间轴上的**起点**，与后续查询窗口同轴。
+        if self.aec is not None and self.aec_perception_mode != "off":
+            self._perc_note_mic(x)
 
         # 校准中：优先喂校准器（它要的是原始 mic，且需要连续采集）
         self._feed_calibration(frame)
@@ -575,6 +607,8 @@ class OrchestratorSession:
         只是回声没被消除。
         """
         seg = x.reshape(-1)
+        # 无 AEC 时唇动吃上游 mic（浏览器原生 AEC 已消过回声）。
+        self._feed_face_mono(seg)
         if self.asr is not None:
             try:
                 await self.asr.push(seg)
@@ -967,6 +1001,10 @@ class OrchestratorSession:
         """
         fw = self.face_worker
         prov = getattr(fw, "provider", None) if fw is not None else None
+        if prov is not None and getattr(prov, "audio_mode", "") == "wav":
+            # wav 模式（8773）下 8ch 只用于**录制**，人脸吃 AEC mono
+            # （见 `_feed_face_mono`）。这是预期路径，别报警。
+            return
         if prov is None or not getattr(prov, "pcm8_enabled", False):
             if not getattr(self, "_pcm8_warned_noch", False):
                 self._pcm8_warned_noch = True
@@ -985,6 +1023,26 @@ class OrchestratorSession:
             logger.info("[%s] 8PCM 已接入远端人脸（%d 采样/块，8 声道）",
                         self.session_id, n)
         prov.set_pcm8(pcm8)
+
+    def _feed_face_mono(self, seg: np.ndarray) -> None:
+        """把一段**单声道**音频登记给远端人脸（8773 WAV 门控）。
+
+        源是 **AEC 之后**的音频（``run_aec_recv`` 的输出）—— 播报回声已被
+        消掉，8773 的 CAST-ASD 不会把喇叭声当成用户在说话。没有 AEC 时
+        （浏览器原生 AEC / AEC 未启用）由 ``_fanout_direct`` 喂上游 mic，
+        那一份也已经是浏览器消过回声的，语义一致。
+
+        同步、非阻塞；真正的 WAV 封装 + HTTP 在人脸线程里做。
+        """
+        fw = self.face_worker
+        prov = getattr(fw, "provider", None) if fw is not None else None
+        if prov is None or getattr(prov, "audio_mode", "") != "wav":
+            return
+        if not getattr(self, "_face_mono_logged", False):
+            self._face_mono_logged = True
+            logger.info("[%s] 唇动音频 = AEC 后单声道（wav 模式，"
+                        "640 采样/帧 ⇒ 25Hz）", self.session_id)
+        prov.set_wav_mono(seg)
 
     # ------------------------------------------------------------------ #
     #  8 声道原始输入转储（``-raw8.flac``）
@@ -1089,7 +1147,10 @@ class OrchestratorSession:
             self.stats["video_raw_frames"] += 1
         if self.face_worker is not None:
             # put_nowait：队列满则丢最旧帧（新帧对唇动状态更有价值）
-            self.face_worker.offer(jpeg, self.clock.now())
+            # ⚠️ t 必须是**音频采样轴**（FaceWorker 用 `t // 1600` 聚合 100ms
+            #    唇动窗）。早先传 `clock.now()`（秒，且只有音频块推进 ⇒ 100ms
+            #    粒度）—— 视频 25fps 时多帧拿到同一个 t，wav 配对会重复/跳变。
+            self.face_worker.offer(jpeg, now_ms * SR // 1000)
         # Omni 的 1s 帧：**复用同一份字节**，前端不再单独发一条
         self._maybe_feed_omni(jpeg, now_ms)
 
@@ -1174,15 +1235,48 @@ class OrchestratorSession:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] 原始视频收尾失败：%s", self.session_id, exc)
             return
-        # 合成放到后台线程，**不 await** —— ffmpeg 再慢也不能拖住收尾
-        #
-        # ⚠️ 用 `run_in_executor` 而不是 `asyncio.to_thread`：后者要
-        #    Python ≥3.9，而本模块在 3.8 上也要能导入（本地开发机就是）。
+        # 合成放到后台任务，**不 await** —— ffmpeg 再慢也不能拖住收尾。
+        # 音轨优先用 8ch 原始输入（要等它的 FLAC 转码完），见 `_mux_after_pcm8`。
+        self._mux_task = asyncio.ensure_future(self._mux_after_pcm8())
+
+    async def _mux_after_pcm8(self) -> None:
+        """等 8ch 转 FLAC 完成后 mux —— 音轨优先 8ch（见 raw_dump 说明）。
+
+        ``close()`` 里 `_finish_pcm8_dump()` 先于本方法被调用，所以
+        ``_pcm8_task`` 已经存在。**不在 executor 里等另一个 executor
+        future**（默认线程池会被饿死），改在事件循环里等。
+
+        ⚠️ 超时/失败只告警：本次 mux 退回单声道音轨，flac 稍后出现时
+        留在盘上（不会被删）—— 数据不丢，只差"没进容器"。
+        """
+        from functools import partial
+
         from .raw_dump import mux_raw_video
+
+        raw8, n = None, 0
+        if self._pcm8_task is not None:
+            # 转码是后台线程池干活，这里只等结果。给 4× 实时余量
+            # （30s 对长会话不够：30 分钟录音的 flac 可能要几十秒）。
+            budget = max(30.0, self._pcm8_samples / 16000.0 / 4.0)
+            try:
+                raw8 = await asyncio.wait_for(
+                    asyncio.shield(self._pcm8_task), budget)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[%s] 8ch 转码未在 %.0fs 内完成/失败（%s）—— "
+                               "本次 mux 只用单声道音轨；flac 若稍后生成会保留",
+                               self.session_id, budget, exc)
+                raw8 = None
+        if raw8:
+            n = self._pcm8_samples
         loop = asyncio.get_event_loop()
-        fut = loop.run_in_executor(None, mux_raw_video,
-                                   self._dump_path, self.session_id)
-        self._mux_task = asyncio.ensure_future(fut)
+        try:
+            await loop.run_in_executor(
+                None, partial(mux_raw_video, self._dump_path,
+                              self.session_id, raw8=raw8, raw8_samples=n))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] 合成复现文件失败：%s", self.session_id, exc)
 
     async def on_playback_receipt(self, response_id: str,
                                   phase: str, ctx_time: float,
@@ -1441,6 +1535,9 @@ class OrchestratorSession:
 
         def on_audio(seg: np.ndarray) -> None:
             self._dump_aec_out(seg)
+            # 唇动（8773 wav 模式）吃这段**已消回声**的单声道 —— 与入队
+            # 并列登记，不改变音频路径延迟。
+            self._feed_face_mono(np.asarray(seg).reshape(-1))
             self.stats["aec_segments_out"] += 1
             self.stats["aec_samples_out"] += int(np.asarray(seg).size)
             self.metrics.inc("aec_segments")
@@ -1461,6 +1558,177 @@ class OrchestratorSession:
 
         # AecClient.recv_loop 是 async，直接在 loop 里跑
         await self.aec.recv_loop(on_audio)
+
+    # ---- AEC 感知（snr_db / noise.burst）-------------------------------- #
+
+    async def run_aec_perception(self) -> None:
+        """AEC 感知查询循环：逐 300ms 窗查 ``snr_db`` / ``noise.burst``。
+
+        为什么要单独一路：ASR 的感知吃的是**降噪后**音频，真实环境的噪声
+        已被 SE 抹掉（SNR 偏高、突发噪声被平滑）；AEC 服务能在原始近端
+        上算同样的指标。查询是旁路能力 —— 任何失败都只是「这一窗没有」，
+        永远回退到 ASR 的值。
+
+        时间轴：查询时间原点 = 本轮近端首样本，而 AEC 样本守恒，所以
+        ``aec.sent_ms`` 就是「已可查」的上界（减去批次+推理余量 400ms）。
+        """
+        if self.aec is None or self.aec_perception_mode == "off":
+            return
+        if not getattr(self.aec, "perception_enabled", False):
+            logger.info("[%s] AEC 服务未提供感知（enable_perception 未生效）"
+                        "—— snr/突发噪声仍用 ASR 的值", self.session_id)
+            return
+        logger.info("[%s] AEC 感知已启用（mode=%s，窗=%dms，护栏=%dms）",
+                    self.session_id, self.aec_perception_mode,
+                    self._perc_win_ms, self._perc_guard_ms)
+        while not self.closed:
+            try:
+                await self._perc_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # 感知是旁路：任何异常都不许把会话带下水
+                logger.warning("[%s] AEC 感知步骤异常: %s: %s",
+                               self.session_id, type(exc).__name__, exc)
+            await asyncio.sleep(0.1)
+
+    async def _perc_step(self) -> None:
+        """查一个窗口（能查多少查多少，游标只增）。"""
+        aec = self.aec
+        avail = aec.sent_ms - self._perc_guard_ms
+        if self._perc_cursor_ms + self._perc_win_ms > avail:
+            return
+        a = self._perc_cursor_ms
+        b = a + self._perc_win_ms
+        state = await aec.query_perception(a, b, timeout=1.0)
+        if state is None:
+            self._perc_bad += 1
+            self._perc_fail_streak += 1
+            now = time.monotonic()
+            if self._perc_stuck_since is None:
+                self._perc_stuck_since = now
+            if self._perc_fail_streak == 10:
+                logger.warning("[%s] AEC 感知连续 %d 次查询失败（游标 %dms）"
+                               "—— 继续重试；查得太多时说明服务端缓存已滚动"
+                               "出界", self.session_id,
+                               self._perc_fail_streak, a)
+            # 兜底：缓存是滚动的（服务端只留最近几秒），一直失败会让游标
+            # 永久卡在同一个起点、感知整体失效。超过 5s 就跳过这窗。
+            if now - self._perc_stuck_since > 5.0:
+                logger.warning("[%s] AEC 感知卡在 %dms 超过 5s —— 跳过该窗口",
+                               self.session_id, a)
+                self._perc_cursor_ms = b
+                self._perc_fail_streak = 0
+                self._perc_stuck_since = None
+            return
+        self._perc_fail_streak = 0
+        self._perc_stuck_since = None
+        self._perc_cursor_ms = b
+        self._perc_done += 1
+
+        snr = state.get("snr_db")
+        try:
+            snr = float(snr) if snr is not None else None
+        except (TypeError, ValueError):
+            snr = None
+        nz = state.get("noise")
+        nz = nz if isinstance(nz, dict) else {}
+        burst = nz.get("burst")
+        burst = burst if isinstance(burst, dict) else {}
+        detected = bool(burst.get("detected"))
+        # ---- 静音窗剔除（**只对 snr**）----
+        # 近端没语音的窗口 SNR 天然很低，采纳它会让 IC 的
+        # `hearing_doubt()` 判「没听清」→ 用户正常说话却反复「请再说」。
+        # 突发噪声则相反：它典型就发生在静音里（有语音时被掩蔽），
+        # 用语音能量门去筛会把唯一能检到的窗口剔掉 —— 所以 burst 不筛。
+        rms_db = self._perc_window_rms(a, b)
+        gated = (rms_db is not None
+                 and self._perc_noise_floor_db is not None
+                 and rms_db >= self._perc_noise_floor_db + 6.0)
+        if not gated:
+            snr = None
+        self._perc_windows.append({
+            "start_ms": a, "end_ms": b,
+            "snr_db": snr, "burst": detected,
+            "burst_type": burst.get("type"),
+            "burst_prob": burst.get("prob"),
+            "gated": gated,
+        })
+        self._perc_trim()
+
+    def _perc_note_mic(self, x: np.ndarray) -> None:
+        """记一块原始近端的电平（100ms 块），维护自适应噪底。"""
+        n = x.shape[-1]
+        rms = float(np.sqrt(np.mean(x ** 2))) + 1e-9
+        db = 20.0 * float(np.log10(rms))
+        t_end = int((self.aec.samples_sent + n) * 1000 // SR)
+        self._perc_rms.append((t_end, db))
+        # 噪底：快降慢升（每块最多 +0.05dB ≈ 0.5dB/s）。这样长时间的
+        # 稳态噪声会被当成底，而偶尔的咳嗽/关门不会把底抬高。
+        if self._perc_noise_floor_db is None or db < self._perc_noise_floor_db:
+            self._perc_noise_floor_db = db
+        else:
+            self._perc_noise_floor_db = min(db, self._perc_noise_floor_db + 0.05)
+        while self._perc_rms and self._perc_rms[0][0] < t_end - 2500:
+            self._perc_rms.popleft()
+
+    def _perc_window_rms(self, start_ms: int, end_ms: int) -> Optional[float]:
+        """窗口内 100ms 块的**最大**电平（dBFS）。含语音的窗必然过门。"""
+        vals = [db for (t_end, db) in self._perc_rms
+                if start_ms < t_end <= end_ms]
+        return max(vals) if vals else None
+
+    def _perc_trim(self) -> None:
+        if self.aec is None:
+            return
+        keep_from = self.aec.sent_ms - 2500
+        while self._perc_windows and self._perc_windows[0]["end_ms"] < keep_from:
+            self._perc_windows.popleft()
+
+    def _perc_values(self) -> Optional[Dict[str, Any]]:
+        """近 2.5s 的聚合值；没有任何窗口时返回 None（保留 ASR 原值）。"""
+        if self.aec_perception_mode == "off" or self.aec is None:
+            return None
+        if not self._perc_windows:
+            return None
+        now_ms = self.aec.sent_ms
+        wins = [w for w in self._perc_windows if w["end_ms"] >= now_ms - 2500]
+        if not wins:
+            return None
+        snrs = [w["snr_db"] for w in wins if w["snr_db"] is not None]
+        # 中位数：单窗抖动（服务端只在跨「静音→语音」的窗口给 snr，值本身
+        # 也有 ±5dB 的跳变）会把 snr 压到 5dB 以下误触发 hearing_doubt。
+        snr = float(np.median(snrs)) if snrs else None
+        burst_wins = [w for w in wins if w["burst"]]
+        last_burst = burst_wins[-1] if burst_wins else None
+        return {
+            "snr_db": snr,
+            "burst": bool(burst_wins),
+            "burst_type": last_burst["burst_type"] if last_burst else None,
+            "burst_prob": last_burst["burst_prob"] if last_burst else None,
+            "n_win": len(wins),
+            "n_snr": len(snrs),
+            "n_gated": sum(1 for w in wins if w["gated"]),
+        }
+
+    def _log_aec_perception(self, asr_snr: Any,
+                            perc: Dict[str, Any]) -> None:
+        """感知对照日志（值变化或每 5s 一条，避免刷屏）。"""
+        key = (perc["snr_db"], perc["burst"], perc["burst_type"])
+        now = time.monotonic()
+        if key == self._perc_log_key and now - self._perc_logged_at < 5.0:
+            return
+        self._perc_log_key = key
+        self._perc_logged_at = now
+        logger.info(
+            "[%s] AEC 感知: snr=%s burst=%s/%s 窗口=%d(含snr=%d,过门=%d) "
+            "| 原ASR snr=%s%s",
+            self.session_id,
+            "-" if perc["snr_db"] is None else f"{perc['snr_db']:.1f}dB",
+            perc["burst"], perc["burst_type"] or "-",
+            perc["n_win"], perc["n_snr"], perc["n_gated"],
+            "-" if asr_snr is None else asr_snr,
+            "" if self.aec_perception_mode == "apply" else "（未生效）")
 
     async def run_asr_recv(self) -> None:
         """ASR 接收循环：原始 JSON → downstream 事件。
@@ -2557,6 +2825,38 @@ class OrchestratorSession:
         if self.asr is None:
             return
         cur = self.asr.state.to_dict()
+        # ---- AEC 感知覆盖（只动 snr_db / noise.burst）----
+        #
+        # 合并进 ASR 快照而**不发独立事件**：IC 的 `apply_asr` 对感知字段有
+        # 旁路闸门（`aux_ok = turn_complete ≥ MEDIUM`），独立事件在「用户
+        # 没说完」时会被静默吞掉，而感知是连续产生的。合进快照后语义正确：
+        # 与 turn 同一次落地、`content_changed` 清空逻辑照常生效，下游
+        # `_asr_perception_kwargs` 一行不用改。
+        asr_snr = cur.get("snr_db")
+        perc = self._perc_values()
+        if perc is not None:
+            if self.aec_perception_mode == "apply":
+                if perc["snr_db"] is not None:
+                    cur["snr_db"] = round(perc["snr_db"], 1)
+                nz = dict(cur.get("noise") or {})
+                burst = dict(nz.get("burst") or {})
+                burst["detected"] = perc["burst"]
+                if perc["burst"]:
+                    if perc["burst_type"]:
+                        burst["type"] = perc["burst_type"]
+                    if perc["burst_prob"] is not None:
+                        burst["prob"] = perc["burst_prob"]
+                else:
+                    # 没突发时把**上一段的**类型/概率一起清掉，否则下游
+                    # 会读到「detected=false 但 type=pop」的自相矛盾组合。
+                    burst.pop("type", None)
+                    burst.pop("prob", None)
+                nz["burst"] = burst
+                cur["noise"] = nz
+                # ⚠️ floor_dbfs / overlap / 语种情绪事件**不覆盖**：
+                #    AEC 的 floor_dbfs 是逐窗瞬时电平（不是全局噪声底），
+                #    其余几项 AEC 根本不产出 —— 保留 ASR 的原值。
+            self._log_aec_perception(asr_snr, perc)
         if cur == self._last_asr_pushed:
             return
         self._last_asr_pushed = cur
@@ -2569,7 +2869,11 @@ class OrchestratorSession:
                      (cur.get("transcript") or "")[:20])
         # 感知字段只在那一条 2pass-offline 的快照里非空 —— 打出来就能确认
         # 「编排层真的拿到了」，而不是靠猜（它们不参与任何判定）。
-        if cur.get("language") is not None or cur.get("snr_db") is not None:
+        # AEC 感知 apply 时 snr 是**连续值**，会随每窗中位数小幅变化而反复
+        # 触发这条 INFO —— 那种情况下已由 `_log_aec_perception` 出对照日志。
+        if (cur.get("language") is not None or (
+                cur.get("snr_db") is not None
+                and self.aec_perception_mode != "apply")):
             _nz = cur.get("noise") or {}
             _burst = _nz.get("burst") or {}
             logger.info("[%s] 感知字段: lang=%s(%.2f) emo=%s(%.2f) ev=%s "

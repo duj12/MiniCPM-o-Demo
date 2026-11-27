@@ -258,7 +258,11 @@ async def build_session(sid: str, cfg: Settings, send_to_client,
     sess.aec_mode = mode
     if cfg.enable_aec and mode == "service":
         from orchestrator.aec.client import AecClient
-        sess.aec = AecClient(cfg.aec_url, connection_id=sid)
+        # 感知（snr_db / noise.burst）在**原始近端**上算 —— 见 config.aec_perception。
+        # 老版服务不认这个 option，AecClient.connect() 会自动降级重连。
+        sess.aec = AecClient(
+            cfg.aec_url, connection_id=sid,
+            enable_perception=(sess.aec_perception_mode != "off"))
     elif mode == "browser":
         logger.info("[%s] AEC 模式=browser —— 不连云端 AEC（前端原生处理）", sid)
 
@@ -594,6 +598,21 @@ def _preflight_remote_face(cfg: Settings) -> bool:
         # 这种静默降级必须在这里喊出来。
         logger.info("人脸 8PCM 门控 = 开：每次 detect 都会带 8 声道 PCM"
                     "（要求该地址是 8768 版本，否则该字段被忽略、退化为纯视觉）")
+    if cfg.face_audio == "wav":
+        # 8773 CAST-ASD 的契约：每次 detect 必须带 wav_base64/wav_timestamp_us。
+        # 地址指错（还指着 8768/8769）时服务端要么忽略 wav 字段退化成
+        # 纯视觉门控，要么直接 422 —— 两种都是静默降级，必须喊出来。
+        contract = body.get("speaking_contract")
+        fmt = body.get("input_audio_format")
+        if contract != "joint-v1" or fmt != "wav_16k_int16":
+            logger.error(
+                "人脸 wav 模式预检失败：%s 的 speaking_contract=%r、"
+                "input_audio_format=%r（要求 joint-v1 / wav_16k_int16）"
+                "—— 该地址很可能不是 8773，唇动会退化",
+                cfg.face_service_url, contract, fmt)
+        else:
+            logger.info("人脸 wav 门控 = 开：每次 detect 带 40ms AEC 单声道 WAV"
+                        "（8773 CAST-ASD，%s）", body.get("model"))
     return True
 
 
@@ -697,15 +716,16 @@ def build_face(sess: OrchestratorSession, cfg: Settings) -> None:
                 wake_dwell_ms=cfg.face_wake_dwell_ms,
                 timeout_s=cfg.face_service_timeout_s,
                 pcm8=cfg.face_pcm8,
+                audio_mode=cfg.face_audio,
+                wav_fallback=cfg.face_audio_fallback,
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("远端人脸装配失败（%s: %s）—— 本会话降级为无人脸",
                          type(exc).__name__, exc)
             return
         logger.info("人脸模块已装配（远端 %s session=%s 唤醒阈值=%dms "
-                    "8PCM=%s）", cfg.face_service_url, sess.session_id,
-                    provider.wake_dwell_ms,
-                    "开" if provider.pcm8_enabled else "关")
+                    "音频=%s）", cfg.face_service_url, sess.session_id,
+                    provider.wake_dwell_ms, provider.audio_mode)
     else:
         from orchestrator.face.g1face_provider import (G1FaceProvider,
                                                        resolve_g1_root)
@@ -853,6 +873,9 @@ async def handle_client(ws, cfg: Settings) -> None:
         if sess.aec is not None:
             tasks.append(asyncio.create_task(sess.run_aec_recv()))
             tasks.append(asyncio.create_task(sess.run_fanout()))
+            # AEC 感知查询（snr_db / noise.burst 的唯一权威）。off 模式下
+            # 这个协程立刻返回；服务端不支持时会打一行日志后退出。
+            tasks.append(asyncio.create_task(sess.run_aec_perception()))
         if sess.asr is not None:
             tasks.append(asyncio.create_task(sess.run_asr_recv()))
         if sess.omni is not None:

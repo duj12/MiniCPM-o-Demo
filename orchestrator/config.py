@@ -63,6 +63,15 @@ class Settings:
         "ORCH_ASR_PERCEPTION", "1").strip().lower() not in
         ("0", "false", "off", "no"))
 
+    # AEC 感知（``snr_db`` / ``noise.burst``）来源开关：
+    #   "off"    —— 不向 AEC 服务开感知，这两个值继续用 ASR 的（改动前行为）；
+    #   "shadow" —— 照常查询并打日志，**不覆盖** ASR 的值（灰度对照）；
+    #   "apply"  —— 用 AEC 在**原始近端**上算的值覆盖 ASR 的（ASR 吃的是
+    #               SE 之后的音频，真实噪声已被抹掉）。
+    # 只覆盖这两项：``floor_dbfs`` / 交叠 / 语种情绪事件仍只有 ASR 有真值。
+    aec_perception: str = field(default_factory=lambda: str(os.environ.get(
+        "ORCH_AEC_PERCEPTION", "apply")).strip().lower())
+
     # ---- 回声消除模式（可被前端 session.start 覆盖）----
     #   "browser" —— 浏览器原生 AEC（getUserMedia 的 echoCancellation）。
     #                在设备侧工作，**不受网络延迟影响**；不连云端 AEC，
@@ -381,6 +390,20 @@ class Settings:
     #: 打开时必须同时把 ``ORCH_FACE_SERVICE_URL`` 指到 8768。
     face_pcm8: bool = field(default_factory=lambda: os.environ.get(
         "ORCH_FACE_PCM8", "") not in ("", "0", "false", "False"))
+    #: 人脸服务的**音频输入模式**（远端 provider 用）：
+    #:   ``pcm8`` —— 8768/8769：客户端原始 8 声道裸 PCM；
+    #:   ``wav``  —— 8773 CAST-ASD：每帧一片 40ms **AEC 后单声道 WAV**
+    #:                （播报回声已被消掉，唇动不会被 TTS 误触发）；
+    #:   ``none`` —— 纯视觉（8767）。
+    #: 缺省由 ``ORCH_FACE_PCM8`` 推导，向后兼容老脚本。
+    face_audio: str = field(default_factory=lambda: (
+        os.environ.get("ORCH_FACE_AUDIO", "").strip().lower()
+        or ("pcm8" if os.environ.get("ORCH_FACE_PCM8", "") not in
+            ("", "0", "false", "False") else "none")))
+    #: wav 模式下 AEC 断流时的回退：``silence`` = 补静音保持 25Hz 契约
+    #: （``speaking=false``，人脸/身份仍工作）；``none`` = 停止发帧。
+    face_audio_fallback: str = field(default_factory=lambda: os.environ.get(
+        "ORCH_FACE_AUDIO_FALLBACK", "silence").strip().lower())
     #: 录制时是否向客户端要 8 声道原始 PCM（存成 ``-raw8.flac``）。
     #:
     #: 与 ``face_pcm8`` 解耦：人脸要不要 PCM 是**算法**需求，转储要不要是

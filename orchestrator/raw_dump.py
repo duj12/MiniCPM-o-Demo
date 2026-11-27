@@ -1,17 +1,21 @@
 """原始视频转储 —— 边收边写盘，会话结束时 mux 成**单个**文件。
 
-## 一场录制最后留下什么（2026-11-18 起）
+## 一场录制最后留下什么（2026-11-27 起）
 
-只留**两个**文件（其余全是中间文件，成功收尾后自动删）：
+原则上只剩**一个**文件（其余全是中间文件，成功收尾后自动删）：
 
-* ``<prefix>-<sid>-raw8.flac`` —— 客户端送的 **8 声道原始输入**
-  （16k / s16le / 8ch / 设备固定布局：ch0,1 空 · ch2-5 阵列麦 · ch6,7 播报
-  回采）。客户端没送 ``pcm8_base64`` 的会话**不产生**这个文件，此时单声道
-  mic 只能从 ``-raw.mkv`` 的音轨还原。会话中流式写 ``.pcm``（不攒内存），
-  **收尾时才**转 FLAC（见 `pcm8_to_flac`）。
 * ``<prefix>-<sid>-raw.mkv`` —— 视频（``-c:v copy``，逐字节等于算法看到的帧）
-  + **AEC 后**的用户语音（``-c:a copy``）。这就是
-  ``orchestrator_replay.py --video`` 直接能吃的那一份。
+  + **8 声道原始输入**（``-c:a copy``，单音轨）。这就是
+  ``orchestrator_replay.py --video`` 直接能吃的那一份 —— 它从 mkv 里拿到的
+  就是设备原始 8ch（ch2-5 当 mic、ch6-7 当 farend），重跑一遍真 AEC，
+  与在线逐字节一致。
+* 没有 8ch 的会话（浏览器麦 / 客户端没送 ``pcm8_base64``）音轨退回
+  **AEC 后**的单声道用户语音（``ORCH_DUMP_MUX_AUDIO`` 仍可显式选 mic/aec）。
+
+``<prefix>-<sid>-raw8.flac`` 是中间件：会话中流式写 ``.pcm``（不攒内存），
+收尾时转 FLAC（见 `pcm8_to_flac`），**mux 进 mkv 且校验采样数一致后删除**
+（``ORCH_KEEP_RAW8=1`` 保留）。校验不通过则保留 flac —— 绝不因为
+「ffmpeg 说成功」就删掉唯一原始件。
 
 中间文件 ``-mic.wav`` / ``-aec.wav`` / ``-raw.tsv`` / ``-raw.mjpeg``
 在 mux 成功后删除（``ORCH_KEEP_WAV=1`` / ``ORCH_KEEP_RAW_MJPEG=1`` 可保留）。
@@ -26,10 +30,12 @@
 
 ## 音轨用哪一路（``ORCH_DUMP_MUX_AUDIO``）
 
-默认 **``aec``**：AEC 清洗后的**用户语音**。数字人播报从扬声器出来会被
-麦克风拾到（实测回声比直达晚 ~400ms、包络相关 0.6），AEC 把它压掉约
-40dB（TTS 段逐段 ERLE 中位 39.8dB），所以这一路听感上"只有用户在说话"。
-这是**录制回放**的口径（2026-11-07 用户要求）。
+默认 **``auto``**：有 8ch 原始输入就用它（replay 全链路），否则按下面
+``aec`` 的规则退回单声道。
+
+``aec``：AEC 清洗后的**用户语音**。数字人播报从扬声器出来会被麦克风拾到
+（实测回声比直达晚 ~400ms、包络相关 0.6），AEC 把它压掉约 40dB（TTS 段
+逐段 ERLE 中位 39.8dB），所以这一路听感上"只有用户在说话"。
 
 ``mic``：AEC **之前**的原始麦克风，带回声。``orchestrator_replay.py``
 重跑整条链路（含 AEC）时要用它 —— 拿 aec 轨去 replay 等于把回声消两遍。
@@ -64,6 +70,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -101,12 +108,21 @@ _KEEP_MJPEG = os.environ.get("ORCH_KEEP_RAW_MJPEG", "0") == "1"
 #: 唯一的原始输入音频。
 _KEEP_WAV = os.environ.get("ORCH_KEEP_WAV", "0") == "1"
 
+#: mux 成功后是否保留 ``-raw8.flac``（8 声道原始输入）。
+#:
+#: 默认**删**：它已经以 ``-c:a copy`` 进了 mkv 音轨，且删前会**解码校验**
+#: 采样数与录制时累计的一致（见 `mux_raw_video`）。校验不通过则无论这个
+#: 开关如何都保留 —— 唯一原始件不能因为"ffmpeg 说成功"就丢掉。
+_KEEP_RAW8 = os.environ.get("ORCH_KEEP_RAW8", "0") == "1"
+
 #: 复现文件（``-raw.mkv``）的音轨来源，见模块 docstring。
 #:
-#: * ``aec``（默认）—— AEC 清洗后的用户语音，不带数字人播报的回声；
+#: * ``auto``（默认）—— 有 8ch 原始输入就用它，否则退回 ``aec``；
+#: * ``aec`` —— AEC 清洗后的用户语音，不带数字人播报的回声；
 #: * ``mic`` —— AEC 之前的原始麦克风，留给 ``orchestrator_replay.py``
 #:   重跑整条链路（含 AEC）用。
-MUX_AUDIO = (os.environ.get("ORCH_DUMP_MUX_AUDIO") or "aec").strip().lower()
+_MUX_AUDIO_ENV = (os.environ.get("ORCH_DUMP_MUX_AUDIO") or "auto").strip().lower()
+MUX_AUDIO = _MUX_AUDIO_ENV
 
 #: 跳过原因是否要**说出来**。
 #: 在线路径（会话收尾）静默 —— 无摄像头的会话本来就该安静跳过；
@@ -247,6 +263,73 @@ def _wav_duration_ms(path: Path) -> int:
         return 0
 
 
+def _probe_audio(path: Path) -> Tuple[int, int]:
+    """ffprobe 读第一条音轨：(声道数, 时长毫秒)。失败返回 ``(0, 0)``。
+
+    为什么需要它：``_wav_duration_ms`` 用的是标准库 ``wave``，**读不了
+    FLAC** —— 而 8ch 原始输入收尾时正是 FLAC。声道数还用来判断「这个
+    flac 是不是真的 8 声道」（退化的文件别硬塞进 mkv）。
+    """
+    probe = shutil.which("ffprobe")
+    if not probe:
+        return 0, 0
+    cmd = [probe, "-v", "error", "-select_streams", "a:0",
+           "-show_entries", "stream=channels,duration", "-of", "json",
+           str(path)]
+    try:
+        raw = subprocess.run(cmd, capture_output=True,
+                             timeout=20).stdout.decode("utf-8", "replace")
+        streams = json.loads(raw).get("streams") or []
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    if not streams:
+        return 0, 0
+    st = streams[0]
+    try:
+        ch = int(st.get("channels") or 0)
+    except (TypeError, ValueError):
+        ch = 0
+    try:
+        dur = float(st.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    return ch, int(dur * 1000)
+
+
+def _count_decoded_samples(ffmpeg: str, path: Path, channels: int,
+                           timeout_s: float = 300.0) -> int:
+    """解码 mkv 的第一条音轨，返回**采样帧数**（``-1`` 表示失败）。
+
+    用流式读取计数（不把整段音频读进内存：5 分钟 8ch s16le ≈ 150MB）。
+    """
+    fmt = {1: "s16le", 8: "s16le"}.get(channels, "s16le")
+    cmd = [ffmpeg, "-v", "error", "-i", str(path),
+           "-map", "0:a:0", "-f", fmt, "-ac", str(channels), "-"]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        return -1
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            b = proc.stdout.read(1 << 20)
+            if not b:
+                break
+            total += len(b)
+        proc.wait(timeout=timeout_s)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        return -1
+    if proc.returncode != 0:
+        return -1
+    return total // (2 * channels)
+
+
 def _tick_indices(index: List[Tuple[int, int]], total_ms: int) -> List[int]:
     """把「按到达时间记录」的帧重采样到严格的 100ms tick 网格上。
 
@@ -272,6 +355,53 @@ def _tick_indices(index: List[Tuple[int, int]], total_ms: int) -> List[int]:
             i += 1
         out.append(i)
     return out
+
+
+def _feed_ffmpeg(cmd: List[str], mjpeg: Path,
+                 index: List[Tuple[int, int]], ticks: List[int],
+                 timeout_s: float) -> Tuple[bool, Optional["subprocess.Popen"],
+                                            str]:
+    """跑一次 ffmpeg 并按 tick 流式喂帧。返回 ``(成功?, 进程, 错误文本)``。
+
+    抽出来是为了**可重试**（8ch copy 失败 → 重编码 → 去音轨），而每次
+    尝试都要从头喂一遍帧；帧只从盘上读当前这一张，内存不涨。
+    """
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE)
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"{type(exc).__name__}: {exc}"
+    try:
+        prev = -1
+        cur = None
+        with open(mjpeg, "rb") as fh:
+            for k in ticks:
+                while prev < k:
+                    prev += 1
+                    cur = fh.read(index[prev][1])
+                    if len(cur) != index[prev][1]:
+                        raise ValueError("mjpeg 提前结束")
+                assert proc.stdin is not None
+                proc.stdin.write(cur)
+        # ⚠️ **必须用 `close()` + `wait()`，不能再调 `communicate()`**。
+        #    `communicate()` 内部会再 flush 一次 stdin，而此时 stdin 已经
+        #    关了 → `ValueError: flush of closed file`。实测踩过：ffmpeg
+        #    其实**正常跑完了**，但这个异常让调用方以为失败，mkv 虽然写出来
+        #    了却被当成没产出（异常还被 except 吞掉，只留一行 warning）。
+        proc.stdin.close()
+        proc.stdin = None
+        err = proc.stderr.read() if proc.stderr else b""
+        proc.wait(timeout=timeout_s)
+        if proc.returncode != 0:
+            return False, proc, (err or b"").decode("utf-8", "replace")[-500:]
+    except Exception as exc:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        return False, proc, f"{type(exc).__name__}: {exc}"
+    return True, proc, ""
 
 
 def pcm8_to_flac(pcm_path: str, samples: int,
@@ -313,17 +443,24 @@ def pcm8_to_flac(pcm_path: str, samples: int,
 
 
 def mux_raw_video(prefix: str, sid: str, *,
+                  raw8: Optional[str] = None,
+                  raw8_samples: int = 0,
                   timeout_s: float = 180.0) -> Optional[str]:
-    """把 ``-raw.mjpeg`` + 用户语音 wav 合成 ``-raw.mkv``。
+    """把 ``-raw.mjpeg`` + 音轨合成 ``-raw.mkv``。
 
     **视频 ``-c:v copy``**：帧字节与服务端收到的**一模一样**，绝不重编码
     （与 ``flush_video_dump`` 的同一条理由 —— 验证要用原始字节）。
     **音频 ``-c:a copy``**：音轨原样进容器，样本逐位不变。
 
-    ⚠️ 音轨默认取 ``-aec.wav``（AEC 后的用户语音，不带数字人播报的回声），
-    没有才退回 ``-mic.wav``；要让 ``orchestrator_replay.py`` 重跑 AEC 就设
-    ``ORCH_DUMP_MUX_AUDIO=mic``。两路都是 16k 单声道且**逐采样对齐**
-    （实测用户语音段 0 延迟、相关 0.993），换轨不影响音视频对齐。
+    ⚠️ 音轨优先用 **8 声道原始输入**（``raw8``，默认探测
+    ``<prefix>-<sid>-raw8.flac``）：replay 拿到它就能重跑真 AEC，与在线
+    逐字节一致。没有 8ch 时才退回 ``-aec.wav``（AEC 后的用户语音，不带
+    数字人播报的回声），再没有才 ``-mic.wav``；``ORCH_DUMP_MUX_AUDIO`` 仍可
+    显式指定 mic/aec 覆盖这一优先级。
+
+    ``raw8_samples``：录制时累计的 mic 采样数（= 8ch 的帧数）。给了它，
+    合成后会**解码 mkv 校验采样数一致**再决定是否删除 flac —— 唯一原始件
+    不能因为"ffmpeg 说成功"就丢。离线补做不传（校验从时长推不出来）。
 
     ⚠️ 容器必须是 **matroska(.mkv)**：mp4 **装不下 pcm_s16le**
     （``codec not currently supported in container``）。mkv 也已经在
@@ -341,22 +478,33 @@ def mux_raw_video(prefix: str, sid: str, *,
     tsv = Path(f"{prefix}-{sid}-raw.tsv")
     mic = Path(f"{prefix}-{sid}-mic.wav")
     aec = Path(f"{prefix}-{sid}-aec.wav")
+    raw8_path = Path(raw8) if raw8 else Path(f"{prefix}-{sid}-raw8.flac")
     out = Path(f"{prefix}-{sid}-raw.mkv")
 
-    # 音轨来源见模块 docstring：默认 AEC 后的用户语音（不带播报回声）。
-    # ⚠️ 必须**逐采样对齐**才能直接换 —— 两路都从同一帧输入派生，
-    #    实测 0 延迟、相关 0.993，所以不需要任何补偿。
+    # ---- 8ch 原始输入优先（auto / 默认）----
+    use_raw8: Optional[Path] = None
+    raw8_ch, raw8_ms = 0, 0
+    if MUX_AUDIO in ("auto", "raw8") and raw8_path.is_file():
+        raw8_ch, raw8_ms = _probe_audio(raw8_path)
+        if raw8_ch == 8:
+            use_raw8 = raw8_path
+        else:
+            logger.warning("[%s] %s 不是 8 声道（ffprobe: %d）—— "
+                           "音轨退回单声道", sid, raw8_path.name, raw8_ch)
+    elif MUX_AUDIO not in ("auto", "raw8", "aec", "mic"):
+        logger.warning("[%s] 未知的 ORCH_DUMP_MUX_AUDIO=%r —— 按 auto 处理",
+                       sid, MUX_AUDIO)
+
+    # ---- 单声道台轨（没有 8ch 时用）----
+    # ⚠️ 两路都是 16k 单声道且**逐采样对齐**（实测用户语音段 0 延迟、
+    #    相关 0.993），换轨不影响音视频对齐。
     if MUX_AUDIO == "mic":
         audio = mic
-    elif MUX_AUDIO == "aec":
+    else:
         audio = aec if aec.is_file() else mic
         if not aec.is_file():
             logger.info("[%s] 没有 -aec.wav（浏览器原生 AEC / 未连算法 AEC）"
                         "—— 音轨退回 -mic.wav（该路已被上游消过回声）", sid)
-    else:
-        audio = aec if aec.is_file() else mic
-        logger.warning("[%s] 未知的 ORCH_DUMP_MUX_AUDIO=%r —— 按 aec 处理",
-                       sid, MUX_AUDIO)
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -377,9 +525,9 @@ def mux_raw_video(prefix: str, sid: str, *,
                                "若 mkv 已存在，说明这场早已合成完成，无需补做。",
                                sid, mjpeg.name)
         return None
-    if not audio.is_file():
-        logger.warning("[%s] 没有可用的音轨（mic.wav / aec.wav 均缺失，"
-                       "未开音频转储？）—— 跳过 mux", sid)
+    if use_raw8 is None and not audio.is_file():
+        logger.warning("[%s] 没有可用的音轨（raw8.flac / mic.wav / aec.wav "
+                       "均缺失，未开音频转储？）—— 跳过 mux", sid)
         return None
 
     # 读索引（与写线程写出的 tsv 同源，但直接用文件保证与 mjpeg 一致）
@@ -412,59 +560,96 @@ def mux_raw_video(prefix: str, sid: str, *,
                                sid, dims, d, mjpeg)
                 return None
 
-    audio_ms = _wav_duration_ms(audio)
+    if use_raw8 is not None:
+        # 时长优先用**录制时累计的采样数**（精确）；离线补做没有它时退回
+        # ffprobe 时长（够用：tick 网格只需覆盖到音频末尾）。
+        audio_ms = (int(raw8_samples * 1000 // 16000) if raw8_samples
+                    else raw8_ms)
+        audio_name = use_raw8.name
+    else:
+        audio_ms = _wav_duration_ms(audio)
+        if not audio_ms:
+            audio_ms = _probe_audio(audio)[1]
+        audio_name = audio.name
     ticks = _tick_indices(index, audio_ms)
     if not ticks:
         return None
 
     fps = 1000.0 / RAW_TICK_MS
-    cmd = [ffmpeg, "-y", "-loglevel", "error", "-thread_queue_size", "512",
-           "-f", "image2pipe", "-framerate", (f"{fps:g}"),
-           "-vcodec", "mjpeg", "-i", "pipe:0",
-           "-i", str(audio),
-           "-map", "0:v", "-map", "1:a",
-           "-c:v", "copy", "-c:a", "copy",
-           "-f", "matroska", str(out)]
-    logger.info("[%s] 正在合成复现文件：%d 帧 / 音频 %.1fs（%s）→ %s",
-                sid, len(ticks), audio_ms / 1000.0, audio.name, out.name)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    err = b""
-    try:
-        # 按 tick 顺序流式喂帧 —— 内存里只留当前这一帧
-        prev = -1
-        cur = None
-        with open(mjpeg, "rb") as fh:
-            for k in ticks:
-                while prev < k:
-                    prev += 1
-                    cur = fh.read(index[prev][1])
-                    if len(cur) != index[prev][1]:
-                        raise ValueError("mjpeg 提前结束")
-                proc.stdin.write(cur)
-        # ⚠️ **必须用 `close()` + `wait()`，不能再调 `communicate()`**。
-        #    `communicate()` 内部会再 flush 一次 stdin，而此时 stdin 已经
-        #    关了 → `ValueError: flush of closed file`。实测踩过：ffmpeg
-        #    其实**正常跑完了**，但这个异常让调用方以为失败，mkv 虽然写出来
-        #    了却被当成没产出（异常还被 except 吞掉，只留一行 warning）。
-        proc.stdin.close()
-        proc.stdin = None
-        err = proc.stderr.read() if proc.stderr else b""
-        proc.wait(timeout=timeout_s)
-        if proc.returncode != 0:
-            raise RuntimeError((err or b"").decode("utf-8", "replace")[-500:])
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[%s] 合成失败：%s", sid, exc)
-        try:
-            proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
+    logger.info("[%s] 正在合成复现文件：%d 帧 / 音频 %.1fs（%s%s）→ %s",
+                sid, len(ticks), audio_ms / 1000.0, audio_name,
+                "，8ch" if use_raw8 is not None else "", out.name)
+    # ⚠️ 8ch FLAC 在 mkv 里是**单条音轨**；ffmpeg `-c:a copy` 直接拷。
+    #    万一某个构建不支持（或 flac 编码参数怪），依次退回：
+    #    重编码 flac → 去掉音轨（至少留可播的视频）。
+    if use_raw8 is not None:
+        attempts = [
+            (use_raw8, ["-c:a", "copy", "-metadata:s:a:0", "title=raw8"]),
+            (use_raw8, ["-c:a", "flac", "-metadata:s:a:0", "title=raw8"]),
+            (None, []),
+        ]
+    else:
+        attempts = [(audio, ["-c:a", "copy"])]
+    proc = None
+    audio_included = False
+    for k, (a_in, a_codec) in enumerate(attempts, 1):
+        cmd = [ffmpeg, "-y", "-loglevel", "error",
+               "-thread_queue_size", "512",
+               "-f", "image2pipe", "-framerate", (f"{fps:g}"),
+               "-vcodec", "mjpeg", "-i", "pipe:0"]
+        if a_in is not None:
+            cmd += ["-i", str(a_in)]
+        cmd += ["-map", "0:v", "-c:v", "copy"]
+        if a_in is not None:
+            cmd += ["-map", "1:a"] + a_codec
+        cmd += ["-f", "matroska", str(out)]
+        ok, _proc, _err = _feed_ffmpeg(cmd, mjpeg, index, ticks, timeout_s)
+        if ok:
+            proc = _proc
+            audio_included = a_in is not None
+            if k > 1:
+                logger.warning("[%s] mux 第 %d 次尝试成功（%s）", sid, k,
+                               "无音轨" if a_in is None else "重编码音频")
+            break
+        if k == len(attempts):
+            logger.warning("[%s] 合成失败：%s", sid, _err)
+            return None
+        logger.warning("[%s] mux 第 %d 次尝试失败（%s）：%s —— 换方式重试",
+                       sid, k, "copy" if k == 1 else "flac", _err[-200:])
+    if proc is None:
         return None
+
     # 成功判据用**文件真的在且非空**，不只信 returncode —— 多一道保险，
     # 免得再出现"其实写出来了却报失败"的反向情况
     if not out.is_file() or out.stat().st_size == 0:
         logger.warning("[%s] 合成后文件不存在或为空：%s", sid, out)
         return None
+
+    # ---- 删 flac 之前先校验：mkv 里的音轨采样数必须与录制时累计的一致 ----
+    # 唯一原始件不能因为"ffmpeg 说成功"就丢掉。只在线路径有精确的
+    # ``raw8_samples``；离线补做从时长推不出精确帧数，跳过校验（且不删）。
+    raw8_verified = False
+    if use_raw8 is not None:
+        if raw8_samples:
+            got = _count_decoded_samples(ffmpeg, out, 8)
+            if got == raw8_samples:
+                raw8_verified = True
+            else:
+                logger.warning(
+                    "[%s] ⚠️ mkv 音轨采样数校验不符（解码 %d / 录制 %d）"
+                    "—— 保留 %s 不删", sid, got, raw8_samples,
+                    use_raw8.name)
+        if raw8_verified and not _KEEP_RAW8:
+            try:
+                mb = use_raw8.stat().st_size / 1e6
+                use_raw8.unlink()
+                logger.info("[%s] 已删除 %s（8ch 已在 mkv 音轨里，省 %.0fMB）",
+                            sid, use_raw8.name, mb)
+            except OSError as exc:
+                logger.warning("[%s] 删除 %s 失败：%s", sid, use_raw8.name, exc)
+        elif not raw8_verified and not raw8_samples:
+            logger.info("[%s] 离线补做：保留 %s（采样数无法精确校验）",
+                        sid, use_raw8.name)
 
     # ⚠️ **mjpeg 是 mkv 的逐字节前置**（``-c:v copy``，见本模块 docstring）。
     #    合成成功后它就是冗余的，删掉只留 mkv。
@@ -477,19 +662,23 @@ def mux_raw_video(prefix: str, sid: str, *,
                         sid, mb)
         except OSError as exc:
             logger.warning("[%s] 删除 -raw.mjpeg 失败：%s", sid, exc)
-    # 中间文件：两路 wav 都已进容器（没有 AEC 时进的是 mic），tsv 的时间轴
-    # 也已经被 mkv 的时间戳取代 —— 默认删掉，最终只留 mkv（+ 8ch flac）。
-    if not _KEEP_WAV:
+    # 中间文件：音轨真的进了容器才删。若最后退化到「无音轨」那次尝试，
+    # 这些 wav 就是唯一的音频 —— **绝不能删**。
+    if not _KEEP_WAV and audio_included:
         for p in (mic, aec, tsv):
             try:
                 if p.is_file():
                     p.unlink()
             except OSError as exc:
                 logger.warning("[%s] 删除中间文件 %s 失败：%s", sid, p, exc)
-    logger.info("[%s] ✅ 复现文件已生成：%s（%.1fMB，video=copy audio=copy，"
+    elif not audio_included:
+        logger.warning("[%s] ⚠️ mkv 没有音轨 —— 保留 mic/aec/tsv 原始件", sid)
+    logger.info("[%s] ✅ 复现文件已生成：%s（%.1fMB，video=copy audio=%s，"
                 "尺寸=%s，%d 帧）。复现：python orchestrator_replay.py "
                 "--video %s --face-fps %d --omni-fps 1",
-                sid, out, out.stat().st_size / 1e6, dims, len(ticks), out,
+                sid, out, out.stat().st_size / 1e6,
+                "copy" if audio_included else "none",
+                dims, len(ticks), out,
                 int(round(1000.0 / RAW_TICK_MS)))
     return str(out)
 

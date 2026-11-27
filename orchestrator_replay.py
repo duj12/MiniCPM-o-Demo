@@ -50,6 +50,10 @@
 
     # 模拟中途插话（在指定秒数触发一次 barge-in）
     python orchestrator_replay.py --audio xx.wav --bargein-at 5,12
+
+    # 回放编排自己的录制：mkv 的音轨是 8 声道原始输入（ch2-5 麦 + ch6-7 回采）
+    # ⇒ mic/ref 自动拆出来、AEC 自动走 service（服务端真 AEC，与真机同路径）
+    python orchestrator_replay.py /data/.../orchdump/agv/s/xxx-raw.mkv
 """
 from __future__ import annotations
 
@@ -1554,6 +1558,9 @@ class OrchestratorReplayClient:
         #: 服务端在 session.ready 里下发的当前默认值（ASR 调参 + 提示词）。
         #: 只作展示/核对用 —— 我们没显式覆盖的项，生效的就是它。
         self.server_defaults: dict = {}
+        #: 服务端在 `session.ready` 里声明的「要不要 8ch PCM」（录制/8PCM 门控）。
+        #: `--pcm8 auto` 据此决定发不发 —— 上行 8ch 约 341KB/s，没必要白送。
+        self.want_pcm8 = False
         self.closed = False
         self.error: Optional[str] = None
 
@@ -1635,6 +1642,7 @@ class OrchestratorReplayClient:
                 # 服务端下发的**当前默认值** —— 我们没显式覆盖的项，实际
                 # 用的就是这些。打出来免得"以为在用默认，其实不是"。
                 self.server_defaults = msg.get("defaults") or {}
+                self.want_pcm8 = bool(msg.get("want_pcm8"))
                 if self.verbose:
                     print(f"  会话建立 id={self.session_id} "
                           f"sample_rate={msg.get('sample_rate')} lead_ms={self.lead_ms}")
@@ -1644,19 +1652,30 @@ class OrchestratorReplayClient:
 
     # ------------------------------ 上行 ------------------------------ #
 
-    async def send_audio(self, x: np.ndarray) -> None:
+    async def send_audio(self, x: np.ndarray,
+                         ref: Optional[np.ndarray] = None,
+                         pcm8: Optional[bytes] = None) -> None:
         """送一个 100ms mic 块（float32 16k）。
 
         ``ctx_time`` 是本块**首采样**的 ctx 时刻；服务端据此拟合
         ctx↔会话采样 映射。**必须 > 0**（0 是"没上报"的哨兵）。
+
+        ``ref``：与 ``x`` **等长**的回采通道（服务端直接当 AEC farend，
+        D=0）；``pcm8``：8 声道交错 int16 原始字节（录制/8PCM 门控用）。
+        两者都不给时与旧行为逐字节相同。
         """
-        await self.ws.send(json.dumps({
+        msg = {
             "type": "audio",
             "audio_base64": b64f32(x),
             "t_ms": 0,
             "ctx_time": self.clock.now(),
             "epoch": self.epoch,
-        }, ensure_ascii=False))
+        }
+        if ref is not None:
+            msg["ref_base64"] = b64f32(ref)
+        if pcm8 is not None:
+            msg["pcm8_base64"] = b64bytes(pcm8)
+        await self.ws.send(json.dumps(msg, ensure_ascii=False))
 
     async def send_video_face(self, jpeg: Optional[bytes]) -> None:
         if not jpeg:
@@ -2095,35 +2114,125 @@ def resolve_asset(path: str) -> str:
     raise SystemExit("找不到资源：%s\n  （也试过 %s）" % (path, alt))
 
 
-def load_audio(path: str, max_s: Optional[float] = None) -> np.ndarray:
-    """读 wav/flac（soundfile）或从视频提音轨（ffmpeg）→ 16k float32。"""
-    # 先按音频文件试（wav/flac/mp3 等）
+@dataclass
+class ReplayAudio:
+    """回放输入：mic（必填）+ 可选 farend（AEC 参考）+ 可选 8ch 原始。
+
+    * ``mic`` —— 送进服务的 ``audio_base64``（单声道）。
+    * ``ref`` —— 与 ``mic`` **逐采样对齐**的回采通道，走 ``ref_base64``；
+      AEC 用它当 farend（D=0），与在线页面同一口径。
+    * ``pcm8`` —— 8 声道交错 int16（N×8），走 ``pcm8_base64``（录制/门控用）。
+    """
+    mic: np.ndarray
+    ref: Optional[np.ndarray] = None
+    pcm8: Optional[np.ndarray] = None
+    desc: str = ""
+
+
+def _audio_channels(path: str) -> int:
+    """ffprobe 读第一条音轨的声道数；失败返回 0（当作单声道）。"""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1",
+             path],
+            capture_output=True, check=True, timeout=30).stdout.decode()
+        return int(out.strip().splitlines()[0])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _read_audio_2d(path: str) -> Tuple[np.ndarray, int]:
+    """读成 ``(N, C)`` float32。soundfile 优先（wav/flac），失败走 ffmpeg。
+
+    ⚠️ mkv 必须走 ffmpeg。**不要盲目 ``-ac 8``** —— 那会把单声道老录像
+    上混成假 8 声道，replay 就会拿零通道当 mic。先 ffprobe 看真实声道数。
+    """
     try:
         import soundfile as sf
         x, sr = sf.read(path, dtype="float32", always_2d=True)
-        if x.shape[1] == 8:
-            # 8 声道原始输入（`-raw8.flac`：16k / ch0..7 交错，设备固定布局）。
-            # 只取阵列麦 ch2..5 的均值 —— 与前端 `alsaDownmix`（mic 模式）
-            # **同一规则**；ch0/1 是静音、ch6/7 是本机回采（AEC 参考），
-            # 直接 mean(axis=1) 会把播报回声混进麦克风。
-            x = x[:, 2:6].mean(axis=1)
-        else:
-            x = x.mean(axis=1)                  # 多声道混合（其它来源）
-        if sr != SR:
-            x = _resample(x, sr, SR)
-        return x[:int(max_s * SR)] if max_s else x.astype(np.float32)
-    except Exception:  # noqa: BLE001 —— 不是音频文件，当视频处理
+        return x, int(sr)
+    except Exception:  # noqa: BLE001 —— 不是音频文件（如 mkv），交给 ffmpeg
         pass
+    ch = 8 if _audio_channels(path) == 8 else 1
     cmd = ["ffmpeg", "-y", "-i", path, "-vn",
-           "-acodec", "pcm_f32le", "-ar", str(SR), "-ac", "1"]
-    if max_s:
-        cmd += ["-t", str(max_s)]
-    cmd += ["-f", "f32le", "pipe:1"]
+           "-acodec", "pcm_f32le", "-ar", str(SR), "-ac", str(ch),
+           "-f", "f32le", "pipe:1"]
     try:
         out = subprocess.run(cmd, capture_output=True, check=True).stdout
-        return np.frombuffer(out, dtype=np.float32).copy()
     except subprocess.CalledProcessError:
         raise SystemExit(f"无法从 {path} 提取音频（ffmpeg 失败，且不是音频文件）")
+    return np.frombuffer(out, dtype=np.float32).reshape(-1, ch).copy(), SR
+
+
+def load_replay_audio(path: str,
+                      max_s: Optional[float] = None,
+                      ref_ch: str = "") -> ReplayAudio:
+    """读 wav/flac/mkv → mic（+ ref / pcm8 若来源是 8 声道）。
+
+    8 声道布局（设备固定）：ch0,1 空 · ch2-5 阵列麦 · ch6,7 播报回采 ——
+    与前端 ``alsaDownmix`` / ``sendChunk`` **同一规则**：mic=ch2-5 均值、
+    ref=ch6-7 均值。直接 ``mean(axis=1)`` 会把播报回声混进麦克风。
+    """
+    x, sr = _read_audio_2d(path)
+    notes: List[str] = []
+    ref: Optional[np.ndarray] = None
+    pcm8: Optional[np.ndarray] = None
+    if x.shape[1] == 8:
+        mic = x[:, 2:6].mean(axis=1)
+        # 回采通道：默认 ch6+ch7 均值（与页面 sendChunk 同口径）。**但** AGV
+        # 上常有一路恒为数字静音 —— 取均值等于把 farend 幅度砍半，AEC 的
+        # 参考轨量纲就错了（memory: farend 量纲必须归一化）。所以先测峰值，
+        # 只有一路活跃时自动只取那一路；--ref-ch 可强制指定。
+        chs = [6, 7]
+        if ref_ch.strip():
+            chs = [int(ref_ch)]
+        pk = {c: (float(np.max(np.abs(x[:, c]))) if x.shape[0] else 0.0)
+              for c in (6, 7)}
+        print(f"  8 声道输入：ch6 峰值 {pk[6]:.3f}　ch7 峰值 {pk[7]:.3f}")
+        if (not ref_ch.strip() and max(pk.values()) > 1e-3
+                and min(pk.values()) < 1e-4):
+            gaps = [c for c in (6, 7) if pk[c] < 1e-4]
+            live = [c for c in (6, 7) if c not in gaps]
+            chs = live[:1]
+            notes.append(f"ch{gaps[0]} 近似数字静音 ⇒ farend 只用 ch{chs[0]}")
+        ref = x[:, chs].mean(axis=1)
+        if sr == SR:
+            pcm8 = np.clip(x * 32767.0, -32768, 32767).astype("<i2")
+        else:
+            notes.append(f"采样率 {sr} ≠ 16000，不生成 pcm8")
+        desc = ("8ch：mic=ch2-5 ref="
+                + ("-".join(str(c) for c in chs)
+                   if len(chs) > 1 else f"ch{chs[0]}")
+                + "（服务端真 AEC，D=0）")
+    elif x.shape[1] == 1:
+        mic = x[:, 0]
+        desc = "单声道（无 farend，AEC 参考由服务端 TTS 轨提供）"
+    else:
+        mic = x.mean(axis=1)
+        desc = f"{x.shape[1]} 声道 → 均值下混"
+    if sr != SR:
+        mic = _resample(mic, sr, SR)
+        if ref is not None:
+            ref = _resample(ref, sr, SR)
+    if max_s:
+        n = min(len(mic), int(max_s * SR))
+        mic = mic[:n]
+        if ref is not None:
+            ref = ref[:n]
+        if pcm8 is not None:
+            pcm8 = pcm8[:n]
+    for note in notes:
+        print(f"  ⚠️ {note}")
+    return ReplayAudio(mic=np.ascontiguousarray(mic, dtype=np.float32),
+                       ref=(None if ref is None
+                            else np.ascontiguousarray(ref, dtype=np.float32)),
+                       pcm8=pcm8, desc=desc)
+
+
+def load_audio(path: str, max_s: Optional[float] = None) -> np.ndarray:
+    """只要 mic 的旧接口（保留给只关心波形的调用方）。"""
+    return load_replay_audio(path, max_s=max_s).mic
 
 
 def _resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
@@ -2190,6 +2299,8 @@ async def run_replay(client: OrchestratorReplayClient, audio: np.ndarray,
                      args, window: Optional["FaceWindow"] = None,
                      src_speaker: Optional["Speaker"] = None,
                      play_tts: bool = True, play_src: bool = True,
+                     send_pcm8: bool = False,
+                     ra: Optional["ReplayAudio"] = None,
                      ) -> OrchestratorReplayClient:
     """按**真实实时节奏**回放：音频 100ms/块，人脸 25fps，Omni 1fps。
 
@@ -2252,14 +2363,36 @@ async def run_replay(client: OrchestratorReplayClient, audio: np.ndarray,
 
             # ── 音频：每 100ms 一块 ──
             if idx / 10.0 <= now_v:
+                a, b = idx * MIC_CHUNK, (idx + 1) * MIC_CHUNK
                 if idx < n_chunks:
-                    chunk = audio[idx * MIC_CHUNK:(idx + 1) * MIC_CHUNK]
+                    chunk = audio[a:b]
                     if len(chunk) < MIC_CHUNK:
                         chunk = np.pad(chunk, (0, MIC_CHUNK - len(chunk)))
                 else:
                     # 尾静音：让 ASR 的 VAD 闭合最后一段
                     chunk = np.zeros(MIC_CHUNK, dtype=np.float32)
-                await client.send_audio(chunk.astype(np.float32))
+                # farend：与 mic **同一片段**，逐采样对齐（D=0）。只在
+                # service 模式下发 —— browser/off 时服务端没有 AEC 客户端。
+                ref_chunk = None
+                if (ra is not None and ra.ref is not None
+                        and args.aec_mode == "service"):
+                    if idx < n_chunks:
+                        r = ra.ref[a:b]
+                        ref_chunk = (r if len(r) == MIC_CHUNK else np.pad(
+                            r, (0, MIC_CHUNK - len(r))))
+                    else:
+                        ref_chunk = np.zeros(MIC_CHUNK, dtype=np.float32)
+                pcm8_chunk = None
+                if send_pcm8 and ra is not None and ra.pcm8 is not None:
+                    if idx < n_chunks:
+                        p = ra.pcm8[a:b]
+                        if len(p) < MIC_CHUNK:
+                            p = np.pad(p, ((0, MIC_CHUNK - len(p)), (0, 0)))
+                    else:
+                        p = np.zeros((MIC_CHUNK, 8), dtype="<i2")
+                    pcm8_chunk = np.ascontiguousarray(p, dtype="<i2").tobytes()
+                await client.send_audio(chunk.astype(np.float32),
+                                        ref_chunk, pcm8_chunk)
                 # ── 纯音频：把**同一块**输入音频也放出来 ──
                 # ⚠️ 必须**跟着 100ms 的块节奏**（外层这个 `if`），不能放在
                 #    每 tick 都执行的地方 —— 主循环 TICK_S 只有 4ms，那样等于
@@ -2568,9 +2701,25 @@ async def main_async(args) -> int:
     src = resolve_asset(args.audio or args.video)
     if args.video:
         args.video = resolve_asset(args.video)
-    audio = load_audio(src, max_s=args.max_audio_s)
+    # 8 声道来源（`-raw8.flac` / 新的 mkv）会同时给出 mic + farend + pcm8，
+    # 这样 replay 与在线页面走**同一条** AEC 链路（ref 逐采样对齐，D=0）。
+    ra = load_replay_audio(src, max_s=args.max_audio_s,
+                           ref_ch=getattr(args, "ref_ch", ""))
+    audio = ra.mic
     if args.audio_seconds:
-        audio = audio[:int(args.audio_seconds * SR)]
+        _n = int(args.audio_seconds * SR)
+        audio = audio[:_n]
+        if ra.ref is not None:
+            ra.ref = ra.ref[:_n]
+        if ra.pcm8 is not None:
+            ra.pcm8 = ra.pcm8[:_n]
+    print(f"  输入音频  ：{ra.desc}")
+    # ---- AEC 模式：auto = 有回采通道就走 service，否则 browser ----
+    if args.aec_mode == "auto":
+        args.aec_mode = "service" if ra.ref is not None else "browser"
+        print(f"  AEC 模式  ：auto → {args.aec_mode}")
+    elif args.aec_mode == "off" and ra.ref is not None:
+        print("  ⚠️ 输入带 farend 但 --aec-mode=off —— 服务端不会做回声消除")
 
     from orchestrator.perception import uses_face as _mode_uses_face
     from orchestrator.perception import uses_vision as _mode_uses_vision
@@ -2701,10 +2850,19 @@ async def main_async(args) -> int:
     t0 = time.monotonic()
     try:
         await client.connect()
+        # 8ch 上行只在需要时发：auto = 服务端 session.ready 说要（录制/8PCM
+        # 门控），否则白送 ~341KB/s。连上才知道，所以在这里定。
+        send_pcm8 = (args.pcm8 == "on"
+                     or (args.pcm8 == "auto" and client.want_pcm8))
+        if send_pcm8 and ra.pcm8 is not None:
+            print("  8ch PCM   ：发（服务端要 8 声道原始帧）")
+        elif args.pcm8 == "on" and ra.pcm8 is None:
+            print("  ⚠️ --pcm8=on 但输入不是 16k/8ch —— 发不了 pcm8")
         _print_effective_params(client, asr_params, args.system_prompt)
         await run_replay(client, audio, face_frames, omni_frames, args, window,
                          src_speaker=src_speaker,
-                         play_tts=play_tts, play_src=play_src)
+                         play_tts=play_tts, play_src=play_src,
+                         send_pcm8=send_pcm8, ra=ra)
     except KeyboardInterrupt:
         print("\n  [中断]")
     except Exception as exc:  # noqa: BLE001
@@ -2767,11 +2925,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="显式关掉 IC（覆盖服务端默认开）—— 回归/对照实验用")
     p.add_argument("--ic-events-out", default="",
                    help="把 IC 的 Action 流落成 JSONL（供 viz 工具画时间轴）")
-    p.add_argument("--aec-mode", default="browser",
-                   choices=["service", "browser", "off"],
-                   help="回声消除模式（默认 browser=浏览器原生 AEC）。"
-                        "⚠️ 本工具**不模拟声学回声**，AEC 模式对回放结果"
-                        "基本没影响，只影响发给服务端的会话配置")
+    p.add_argument("--aec-mode", default="auto",
+                   choices=["auto", "service", "browser", "off"],
+                   help="回声消除模式。auto（默认）= 输入带 ch6/7 回采轨就走 "
+                        "service（服务端拿回采做真 AEC，与真机同一路径），"
+                        "否则 browser。录制 mkv 里的 8ch 轨就带回采 ⇒ 自动 service。"
+                        "⚠️ 本工具**不模拟声学回声**；闭环回声测试请用 "
+                        "test_duplex_sim.py")
+    p.add_argument("--pcm8", default="auto",
+                   choices=["auto", "on", "off"],
+                   help="是否把 8 声道原始 PCM 一并上行（录制/8PCM 门控用，"
+                        "约 341KB/s）。auto（默认）= 只在服务端 session.ready "
+                        "声明 want_pcm8 时发")
+    p.add_argument("--ref-ch", default="",
+                   help="覆盖 farend 采样通道（如 \"6\"）。默认 ch6+ch7 均值；"
+                        "AGV 上 ch7 常为数字静音时自动只取活跃那路")
     p.add_argument("--max-audio-s", type=float, default=None,
                    help="限制音频时长（秒），默认整段")
     p.add_argument("--audio-seconds", type=float, default=0.0,

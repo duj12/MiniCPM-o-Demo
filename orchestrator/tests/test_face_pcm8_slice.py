@@ -24,8 +24,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import sys
+import wave
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -90,6 +94,76 @@ def windows(sent):
     return out, joined, bad_ts
 
 
+def drive_wav(frame_ms: int, dur_ms: int, block_ms: int = 100,
+              stop_audio_ms: int | None = None, start_audio_ms: int = 0):
+    """同 ``drive``，但走 8773 的 wav 模式（喂 AEC 后单声道）。"""
+    prov = RemoteFaceProvider("http://127.0.0.1:9", session_id="wavslice",
+                              audio_mode="wav")
+    sent = []
+
+    def fake_post(path, payload, timeout=None):
+        sent.append(payload)
+        return {"valid": True, "dwell_ms": 0}
+
+    prov._post = fake_post
+
+    stream = np.zeros(0, dtype="<i2")
+    nxt_block = 0
+    t = 0
+    k = 0
+    while t < dur_ms:
+        while nxt_block <= t and (stop_audio_ms is None
+                                  or nxt_block < stop_audio_ms):
+            if nxt_block >= start_audio_ms:
+                # 每块一个不同的常数：解出来的采样能直接对上块序号
+                seg = np.full(BLOCK_SAMPLES, (k + 1) / 1000.0, dtype=np.float32)
+                prov.set_wav_mono(seg)
+                stream = np.concatenate([stream, np.clip(
+                    seg * 32767.0, -32768, 32767).astype("<i2")])
+                k += 1
+            nxt_block += block_ms
+        prov.process(JPEG, t * 16)
+        t += frame_ms
+    return prov, sent, stream
+
+
+def wav_pcm(payload: dict) -> np.ndarray:
+    """解出一帧携带的 WAV；顺带校验容器规格（8773 文档 §3）。"""
+    raw = base64.b64decode(payload["wav_base64"])
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        if (wf.getnchannels() != 1 or wf.getsampwidth() != 2
+                or wf.getframerate() != SR):
+            raise AssertionError("WAV 不是 1ch/16k/16bit")
+        frames = wf.readframes(wf.getnframes())
+    return np.frombuffer(frames, dtype="<i2")
+
+
+def wav_windows(sent):
+    prev_end = None
+    bad = 0
+    sizes = []
+    joined = []
+    for p in sent:
+        pc = wav_pcm(p)
+        n = len(pc)
+        start_us, end_us = p["wav_timestamp_us"], p["timestamp_us"]
+        # 要求 1：半开因果区间（结尾不晚于帧时间戳）
+        if end_us > p["timestamp_us"]:
+            bad += 1
+        # 要求 2：块间首尾相接（误差 ≤ 1µs，这里恒为 0）
+        if prev_end is not None and start_us != prev_end:
+            bad += 1
+        # 时长与采样数一致
+        if end_us - start_us != n * 1_000_000 // SR:
+            bad += 1
+        prev_end = end_us
+        sizes.append(n)
+        joined.append(pc)
+    joined_pcm = (np.concatenate(joined) if joined
+                  else np.zeros(0, dtype="<i2"))
+    return sizes, joined_pcm, bad
+
+
 def main() -> None:
     print("① 25fps 视频 + 100ms 音频块 → detect 应为 ~25Hz")
     prov, sent, stream = drive(40, 10_000)
@@ -121,6 +195,48 @@ def main() -> None:
     for _ in range(50):
         prov.process(JPEG, 0)
     check(len(sent) == n_after, "没有 PCM 时一帧都不发")
+
+    print("④ wav：25Hz + 块间连续 + 不重不漏")
+    prov, sent, stream = drive_wav(40, 10_000)
+    sizes, joined, bad = wav_windows(sent)
+    rate = len(sent) / 10.0
+    check(rate >= 24.0, f"detect 频率 {rate:.1f}Hz（≥24）")
+    check(set(sizes) == {rpmod._WAV_SLICE_SAMPLES},
+          f"每片恒为 640 采样（实际 {sorted(set(sizes))}）")
+    check(bad == 0, f"wav 时间轴连续且 wav_end<=timestamp（错 {bad} 处）")
+    check(np.array_equal(joined, stream[:len(joined)]),
+          "送出音频 == 输入流前缀（不重不漏）")
+
+    print("⑤ wav：音频晚到 200ms → 帧先缓存，音频到齐后逐对发出")
+    prov, sent, stream = drive_wav(40, 2_000, start_audio_ms=200)
+    check(len(sent) > 0, f"最终发出了 {len(sent)} 帧")
+    check(prov.wav_frames_dropped == 0, "没有错配/丢帧")
+    _, joined, bad = wav_windows(sent)
+    check(bad == 0, "晚到场景时间轴仍连续")
+    check(len(joined) >= len(sent) * rpmod._WAV_SLICE_SAMPLES,
+          "每帧都带了它自己那一片音频")
+
+    print("⑥ wav：帧积压有界（音频一直不来也不会无限涨）")
+    prov = RemoteFaceProvider("http://127.0.0.1:9", session_id="wavback",
+                              audio_mode="wav")
+    prov._post = lambda path, payload, timeout=None: {
+        "valid": True, "dwell_ms": 0}
+    for i in range(80):
+        prov.process(JPEG, i * 640)
+    check(len(prov._wav_frames) <= rpmod._WAV_MAX_FRAMES,
+          f"帧队列 ≤ {rpmod._WAV_MAX_FRAMES}（实际 {len(prov._wav_frames)}）")
+    check(prov.wav_frames_dropped >= 80 - rpmod._WAV_MAX_FRAMES,
+          f"超出部分被计为丢帧（{prov.wav_frames_dropped}）")
+
+    print("⑦ wav：AEC 断流 → 补静音保持 25Hz（speaking 必然 false）")
+    prov, sent, stream = drive_wav(40, 1_000, stop_audio_ms=600)
+    n0 = len(sent)
+    prov._wav_last_feed -= 2.0          # 模拟音频已断 2s
+    prov.process(JPEG, 20_000)
+    check(len(sent) > n0, f"断流后仍然发帧（{n0} → {len(sent)}）")
+    tail = wav_pcm(sent[-1])
+    check(len(tail) == rpmod._WAV_SLICE_SAMPLES and not tail.any(),
+          "断流那帧带的是全零静音 WAV")
 
     print()
     if _failures:

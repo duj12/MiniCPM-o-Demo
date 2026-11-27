@@ -32,13 +32,19 @@ URL。
 from __future__ import annotations
 
 import base64
+import collections
 import http.client
+import io
 import json
 import logging
 import socket
+import threading
 import time
-from typing import Any, Optional, Tuple
+import wave
+from typing import Any, Deque, Optional, Tuple
 from urllib.parse import urlsplit
+
+import numpy as np
 
 from .signals import FaceObservation, IdentityEvent
 
@@ -84,6 +90,23 @@ _PCM8_BACKLOG_SLICES = 6
 _PCM8_MAX_SAMPLES = 16000
 _PCM8_MAX_BYTES = _PCM8_MAX_SAMPLES * 8 * 2
 
+#: WAV 模式（8773 CAST-ASD）：每帧带一片 **40ms 单声道 16-bit WAV**。
+#: 与 8PCM 的节奏完全一致（640 采样/帧 ⇒ 25fps 时供给=需求）。
+_WAV_SLICE_SAMPLES = 640
+_WAV_SLICE_BYTES = _WAV_SLICE_SAMPLES * 2
+
+#: WAV 缓冲积压上限（秒）。超过丢最旧的整采样 —— 会破坏块间连续，
+#: 由 422/409 触发的 ``_resync_audio`` 重建会话兜底（与 8PCM 同策略）。
+_WAV_MAX_PENDING_S = 5.0
+
+#: 待发帧队列上限（≈1.6s @25fps）。AEC 输出比视频晚 ~250ms，正常积压 ~6 帧；
+#: 超过说明音频断了，丢最旧帧（丢帧不破坏音频连续性）。
+_WAV_MAX_FRAMES = 40
+
+#: 缓冲连续无新音频多久算「AEC 断了」（秒）—— 之后每帧补发静音 WAV，
+#: 保持 25Hz 契约（``speaking=false``），避免整个 8773 会话因 422 失效。
+_WAV_STARVE_S = 0.8
+
 
 def _samples_to_us(n: int, sr: int = 16000) -> int:
     """采样数 → 微秒（**整数**运算，服务端要 int）。
@@ -115,7 +138,9 @@ class RemoteFaceProvider:
                  timeout_s: float = 2.0,
                  max_jpeg_bytes: int = _DEFAULT_MAX_JPEG_BYTES,
                  close_timeout_s: float = 1.0,
-                 pcm8: bool = False) -> None:
+                 pcm8: bool = False,
+                 audio_mode: str = "",
+                 wav_fallback: str = "silence") -> None:
         parts = urlsplit(base_url if "://" in base_url else f"http://{base_url}")
         if not parts.hostname:
             raise ValueError(f"远端人脸服务地址非法: {base_url!r}")
@@ -130,9 +155,20 @@ class RemoteFaceProvider:
         self._close_timeout_s = float(close_timeout_s)
         self._max_jpeg_bytes = int(max_jpeg_bytes)
 
-        #: 8PCM 门控（8768）。开 ⇒ 每次 detect 都必须带 PCM，且时间戳
-        #: 走**音频采样轴**而不是墙钟（见 ``set_pcm8`` / ``_send_pcm8``）。
-        self.pcm8_enabled = bool(pcm8)
+        #: 音频门控模式：
+        #:   ``none`` —— 纯视觉（8767）；
+        #:   ``pcm8`` —— 8768/8769：每次 detect 带 8 声道裸 PCM；
+        #:   ``wav``  —— 8773 CAST-ASD：每次 detect 带一片 40ms 单声道 WAV
+        #:                （**应喂 AEC 之后的音频**，播报回声不会污染唇动）。
+        #: 时间戳一律走**音频采样轴**而不是墙钟（见 ``_send_*``）。
+        mode = str(audio_mode or "").strip().lower()
+        if not mode:
+            mode = "pcm8" if pcm8 else "none"   # 老参数兼容
+        if mode not in ("none", "pcm8", "wav"):
+            raise ValueError(f"未知 audio_mode: {audio_mode!r}")
+        self.audio_mode = mode
+        #: 8PCM 门控（8768）—— 保留旧属性名，测试/调用方在用。
+        self.pcm8_enabled = mode == "pcm8"
         #: 待发的 8 声道交错 int16 **字节缓冲**（不解交错）。按「每帧切
         #: 40ms 一片」消费，见 ``_send_pcm8``；切成整采样（16 字节）边界。
         self._pcm8_buf = bytearray()
@@ -141,6 +177,23 @@ class RemoteFaceProvider:
         self._pcm8_cursor = 0
         self._pcm8_warned_empty = False
         self.pcm8_blocks = 0
+
+        # ---- WAV 模式（8773）------------------------------------------ #
+        #: ``silence`` = AEC 断流时补静音保持 25Hz；``none`` = 停止发帧。
+        self.wav_fallback = (wav_fallback or "silence").strip().lower()
+        #: 待发的单声道 int16 字节（AEC 输出，事件循环写 / 人脸线程读）。
+        self._wav_buf = bytearray()
+        self._wav_lock = threading.Lock()
+        #: 已交给服务端的采样数 = 音频轴游标（块间连续的唯一起点）。
+        self._wav_cursor = 0
+        #: 音频晚到：JPEG 先进这个队，等缓冲里有它那一片再成对发出。
+        self._wav_frames: Deque[Tuple[bytes, int]] = collections.deque()
+        #: 最近一次收到**真实**音频的时刻（判断 AEC 是否断流）。
+        self._wav_last_feed = time.monotonic()
+        self._wav_warned_empty = False
+        self._wav_starved = False
+        self.wav_blocks = 0
+        self.wav_frames_dropped = 0
 
         self._conn: Optional[http.client.HTTPConnection] = None
         self._frame_size: Optional[Tuple[int, int]] = None
@@ -295,6 +348,10 @@ class RemoteFaceProvider:
             # （不是「有新块才发」—— 那会把视频节拍压到 10Hz）
             return self._send_pcm8(jpeg, t)
 
+        if self.audio_mode == "wav":
+            # 8773：AEC 输出比视频晚 ~250ms ⇒ 帧先进队，等音频到齐再成对发
+            return self._offer_wav(jpeg, t)
+
         ts_us = self._next_timestamp_us()
         payload = {
             "session_id": self.session_id,
@@ -399,23 +456,157 @@ class RemoteFaceProvider:
         self._probe_frame_size(jpeg)
         return self._to_observation(resp, t)
 
-    def _resync_pcm8(self) -> None:
-        """PCM 轴被服务端拒了（422）——重开会话，从 0 重新计时。
+    # ------------------------------------------------------------------ #
+    #  WAV（8773 CAST-ASD）
+    # ------------------------------------------------------------------ #
 
-        8768 是按 ``session_id`` 记账的，块一旦不连续（积压丢弃、客户端
-        换块）、或者采样与帧时间对不上，就会一直 422。``/face/close``
-        让服务端回收该会话，下一次 detect 重新建一个，游标归零即可自愈。
-        代价是 dwell 清零 —— 比「人脸永久失效」便宜得多。
+    def _wav_b64(self, pcm: bytes) -> str:
+        """单声道 int16 → 标准 RIFF/WAVE Base64（16k/16bit，见接入文档 §3）。"""
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def set_wav_mono(self, seg: np.ndarray) -> None:
+        """登记一段 **AEC 之后的单声道**音频（float32，16k）。
+
+        由 ``session.run_aec_recv`` 的 ``on_audio`` 在事件循环里调用；
+        真正拼 WAV + HTTP 在人脸线程（``process``）里做。**非阻塞**：
+        这里只做一次 int16 转换 + 追加，不碰网络。
+
+        为什么要 AEC 之后：8773 用音频做 VAD/主说话人判定，喂 AEC 前
+        的音频会把**播报回声**当成用户说话。AEC 输出与视频帧在会话采样轴
+        上对齐（帧晚到 ~250ms 由帧队列吸收，见 ``_offer_wav``）。
+        """
+        if self.audio_mode != "wav":
+            return
+        a = np.asarray(seg, dtype=np.float32).reshape(-1)
+        if a.size == 0:
+            return
+        pcm = np.clip(a * 32767.0, -32768, 32767).astype("<i2").tobytes()
+        with self._wav_lock:
+            self._wav_buf += pcm
+            cap = int(_WAV_MAX_PENDING_S * 16000) * 2
+            if len(self._wav_buf) > cap:
+                del self._wav_buf[:len(self._wav_buf) - cap]
+                self._warn_limited("WAV 积压超过 %.0fs —— 丢弃最旧音频",
+                                   _WAV_MAX_PENDING_S)
+        self._wav_last_feed = time.monotonic()
+        self._wav_starved = False
+
+    def _offer_wav(self, jpeg: bytes, t: int) -> Optional[FaceObservation]:
+        """把帧放进待配对队列，再尽量把「帧 + 它那一片音频」成对发出。
+
+        返回**本次真正发出**的帧的观测（可能不是入参这一帧：音频晚到时
+        先发队头那些）。一帧都没发出去 ⇒ ``None``（行为与 8768 缺 PCM 时
+        一致：Skip，不拿旧片/旧帧凑数）。
+        """
+        # 单调保护：视频时间戳倒退/重复（换 epoch、前端补发）只会有害
+        if self._wav_frames and t <= self._wav_frames[-1][1]:
+            self.wav_frames_dropped += 1
+            return None
+        self._wav_frames.append((jpeg, int(t)))
+        # 积压上限：丢**最旧**帧（丢帧不破坏音频连续性，只是少一次判定）
+        while len(self._wav_frames) > _WAV_MAX_FRAMES:
+            self._wav_frames.popleft()
+            self.wav_frames_dropped += 1
+            self._warn_limited("WAV 帧积压超过 %d —— 丢弃最旧帧",
+                               _WAV_MAX_FRAMES)
+
+        last: Optional[FaceObservation] = None
+        # 每次最多发几对：正常情况下音频 1x 到达，一拍只有一对。
+        # 上限只是防止一次 process 里做十几个 HTTP（会拖住人脸线程）。
+        for _ in range(6):
+            if not self._wav_frames:
+                break
+            with self._wav_lock:
+                avail = len(self._wav_buf)
+            if avail < _WAV_SLICE_BYTES:
+                if self._wav_frames and self.wav_fallback == "silence" \
+                        and time.monotonic() - self._wav_last_feed > _WAV_STARVE_S:
+                    # AEC 断流：补一片静音保持 25Hz 契约（speaking 必然
+                    # false）。⚠️ 恢复后音频轴上会留下这段静音的偏移，
+                    # 但帧与音频始终成对发送，唇动不会错配。
+                    with self._wav_lock:
+                        self._wav_buf += b"\x00" * _WAV_SLICE_BYTES
+                    if not self._wav_starved:
+                        self._wav_starved = True
+                        logger.warning("人脸 WAV：AEC 无音频超过 %.1fs —— "
+                                       "补静音保持门控（speaking=false）",
+                                       _WAV_STARVE_S)
+                    continue
+                break
+            jpeg2, t2 = self._wav_frames.popleft()
+            obs = self._send_wav(jpeg2, t2)
+            if obs is not None:
+                last = obs
+        return last
+
+    def _send_wav(self, jpeg: bytes, frame_t: int) -> Optional[FaceObservation]:
+        """发一对（帧 + 下一片 40ms WAV），时间戳全由游标推出。"""
+        with self._wav_lock:
+            if len(self._wav_buf) < _WAV_SLICE_BYTES:
+                return None
+            buf = bytes(self._wav_buf[:_WAV_SLICE_BYTES])
+            del self._wav_buf[:_WAV_SLICE_BYTES]
+        start_us = _samples_to_us(self._wav_cursor)
+        end_us = _samples_to_us(self._wav_cursor + _WAV_SLICE_SAMPLES)
+        payload = {
+            "session_id": self.session_id,
+            # 与 8PCM 同口径：帧时间戳 = 音频末端 ⇒ wav_end_us == timestamp_us，
+            # 因果区间与块间连续都由游标保证（不看墙钟、不看帧率）。
+            "timestamp_us": end_us,
+            "frame_jpeg_b64": base64.b64encode(jpeg).decode("ascii"),
+            "wav_base64": self._wav_b64(buf),
+            "wav_timestamp_us": start_us,
+        }
+        try:
+            resp = self._post("/face/detect", payload)
+        except (RemoteFaceError, socket.timeout, TimeoutError, OSError,
+                http.client.HTTPException) as exc:
+            # 失败：这一片音频放回缓冲头（保持连续），帧丢弃
+            with self._wav_lock:
+                self._wav_buf[:0] = buf
+            self._on_frame_error(exc)
+            return None
+
+        self._wav_cursor += _WAV_SLICE_SAMPLES
+        self._last_ts_us = end_us
+        self.frames_sent += 1
+        self.wav_blocks += 1
+        self._healthy = True
+        self._probe_frame_size(jpeg)
+        # 观测的 t 用**帧自己的**采样时刻：FaceWorker 用 t//1600 聚合 100ms
+        # 唇动窗，拿音频游标会把窗打碎。
+        self._cur_t = frame_t
+        return self._to_observation(resp, frame_t)
+
+    def _resync_pcm8(self) -> None:
+        """音频轴被服务端拒了（422/409）——重开会话，从 0 重新计时。
+
+        8768/8773 都是按 ``session_id`` 记账的，块一旦不连续（积压丢弃、
+        客户端换块、音频断流后补静音）、或者采样与帧时间对不上，就会一直
+        报错。``/face/close`` 让服务端回收该会话，下一次 detect 重新建一个，
+        游标归零即可自愈。代价是 dwell 清零 —— 比「人脸永久失效」便宜得多。
         """
         self._pcm8_buf.clear()
         self._pcm8_cursor = 0
+        with self._wav_lock:
+            self._wav_buf.clear()
+        self._wav_cursor = 0
+        self._wav_frames.clear()
+        self._wav_last_feed = time.monotonic()
         self._last_ts_us = 0
         try:
             self._post("/face/close", {"session_id": self.session_id},
                        timeout=self._close_timeout_s)
         except Exception as exc:  # noqa: BLE001
-            logger.info("8PCM 重同步：会话释放失败（可忽略）：%s", exc)
-        logger.warning("8PCM 时间轴不连续 —— 已重建人脸会话（dwell 清零）")
+            logger.info("音频重同步：会话释放失败（可忽略）：%s", exc)
+        logger.warning("音频时间轴不连续（mode=%s）—— 已重建人脸会话"
+                       "（dwell 清零）", self.audio_mode)
 
     def _probe_frame_size(self, jpeg: bytes) -> None:
         """首帧解析输入尺寸（UI 要把框坐标映射到显示区）。
@@ -533,10 +724,10 @@ class RemoteFaceProvider:
         self.last_error = f"{type(exc).__name__}: {exc}"
         status = getattr(exc, "status", None)
 
-        if status in (409, 422) and self.pcm8_enabled:
-            # 8PCM 门控下这两种都是**粘住**的（服务端记住期望值，之后每帧都拒）：
-            #   422 = PCM 缺失 / 未对齐 / 不连续 / 含未来采样；
-            #   409 = `PCM8 timestamp discontinuity: got X expected Y`
+        if status in (409, 422) and self.audio_mode in ("pcm8", "wav"):
+            # 音频门控下这两种都是**粘住**的（服务端记住期望值，之后每帧都拒）：
+            #   422 = 缺音频 / 未对齐 / 不连续 / 含未来采样；
+            #   409 = `WAV/PCM8 timestamp discontinuity: got X expected Y`
             #         —— 典型是「上一块服务端处理了但响应超时丢了」，重发同一块。
             # 唯一出路是 `/face/close` 重开会话（dwell 清零），否则人脸永久失效。
             self._resync_pcm8()
