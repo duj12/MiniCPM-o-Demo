@@ -502,9 +502,9 @@ class OrchestratorSession:
     def _dump_audio(self, mic: np.ndarray) -> None:
         """攒 mic / AEC 输出两路（仅在开启转储时）。
 
-        两路都是**中间文件**（``-mic.wav`` / ``-aec.wav``）：AEC 输出会 mux
-        进 mkv 的音轨，mic 只在没有 AEC（浏览器原生 AEC）时当兜底音轨；
-        mux 成功后 `raw_dump.mux_raw_video` 会把它们删掉。
+        ``-aec.wav`` 是会话结束时**默认保留**的产物 —— 它就是 ASR / Omni
+        实际吃的音频（``ORCH_KEEP_AEC=0`` 可关）；``-mic.wav`` 只有没有
+        8ch 转储时才有意义（当兜底音轨），默认删（8ch 的 ch2-5 能还原它）。
 
         开启：``ORCH_DUMP_AUDIO=/path/prefix`` + 客户端 ``record_raw=true``。
         默认关闭，零开销；8 声道那一路是单独的流式写盘（见 `_dump_pcm8`）。
@@ -525,11 +525,11 @@ class OrchestratorSession:
         self._dump_aec.append(np.asarray(seg).reshape(-1).copy())
 
     def flush_audio_dump(self) -> None:
-        """会话结束时落两路 **中间** wav：``-mic.wav`` / ``-aec.wav``。
+        """会话结束时落两路 wav：``-mic.wav`` / ``-aec.wav``。
 
-        这两份都**不是最终产物**（最终只有 ``-raw8.flac`` + ``-raw.mkv``）：
-        AEC 输出会被 mux 进 mkv 音轨，mic 只在没有 AEC 时当兜底音轨 ——
-        mux 成功后 `raw_dump.mux_raw_video` 会删掉它们。
+        mux 成功后 ``raw_dump.mux_raw_video`` 默认**保留 ``-aec.wav``**
+        （= ASR/Omni 的输入，排查识别问题要单独听）、删掉 ``-mic.wav``；
+        没有 8ch 时 mic 可能作为兜底音轨进 mkv。``ORCH_KEEP_WAV=1`` 全留。
 
         farend / 未补偿参考轨不再落盘：前者 = 8ch 的 ch6/7，后者已无用途
         （见 `_dump_audio` 的说明）。

@@ -2,23 +2,27 @@
 
 ## 一场录制最后留下什么（2026-11-27 起）
 
-原则上只剩**一个**文件（其余全是中间文件，成功收尾后自动删）：
+成功收尾后留**三个**文件（其余是中间文件，自动删）：
 
 * ``<prefix>-<sid>-raw.mkv`` —— 视频（``-c:v copy``，逐字节等于算法看到的帧）
   + **8 声道原始输入**（``-c:a copy``，单音轨）。这就是
   ``orchestrator_replay.py --video`` 直接能吃的那一份 —— 它从 mkv 里拿到的
   就是设备原始 8ch（ch2-5 当 mic、ch6-7 当 farend），重跑一遍真 AEC，
   与在线逐字节一致。
-* 没有 8ch 的会话（浏览器麦 / 客户端没送 ``pcm8_base64``）音轨退回
-  **AEC 后**的单声道用户语音（``ORCH_DUMP_MUX_AUDIO`` 仍可显式选 mic/aec）。
+* ``<prefix>-<sid>-raw8.flac`` —— 与 mkv 音轨**同一份** 8 声道原始输入，
+  单独成文件，方便直接抽通道/听/量电平（``ORCH_KEEP_RAW8=0`` 关掉，
+  回到只留 mkv）。会话中流式写 ``.pcm``（不攒内存），收尾时转 FLAC
+  （见 `pcm8_to_flac`）。删 flac 前**解码校验**采样数与录制时累计的一致。
+* ``<prefix>-<sid>-aec.wav`` —— **AEC 之后**的单声道。它就是 ASR / Omni
+  实际吃的音频（AEC 输出队列满时下游会丢段，但 wav 记录的是完整输出），
+  排查"ASR 到底听到了什么"时直接播这一条（``ORCH_KEEP_AEC=0`` 关掉）。
 
-``<prefix>-<sid>-raw8.flac`` 是中间件：会话中流式写 ``.pcm``（不攒内存），
-收尾时转 FLAC（见 `pcm8_to_flac`），**mux 进 mkv 且校验采样数一致后删除**
-（``ORCH_KEEP_RAW8=1`` 保留）。校验不通过则保留 flac —— 绝不因为
-「ffmpeg 说成功」就删掉唯一原始件。
+没有 8ch 的会话（浏览器麦 / 客户端没送 ``pcm8_base64``）mkv 音轨退回
+**AEC 后**的单声道用户语音（``ORCH_DUMP_MUX_AUDIO`` 仍可显式选 mic/aec）。
 
-中间文件 ``-mic.wav`` / ``-aec.wav`` / ``-raw.tsv`` / ``-raw.mjpeg``
-在 mux 成功后删除（``ORCH_KEEP_WAV=1`` / ``ORCH_KEEP_RAW_MJPEG=1`` 可保留）。
+中间文件 ``-mic.wav`` / ``-raw.tsv`` / ``-raw.mjpeg`` 在 mux 成功后删除
+（``ORCH_KEEP_WAV=1`` 可连 ``-aec.wav`` 一起全留；``ORCH_KEEP_RAW_MJPEG=1``
+保留原始帧）。mic 不再单独留：8ch 的 ch2-5 均值能逐样本还原它。
 ``-face.mjpeg`` / ``-omni.mjpeg`` 默认**根本不写**（``ORCH_KEEP_FACE_MJPEG=1``
 才写）—— 它们与 mkv 里的视频逐字节相同。
 
@@ -100,20 +104,26 @@ _QUEUE_MAX = 64
 #: —— 只在要做逐帧取证、且不信任容器封装时才有必要。
 _KEEP_MJPEG = os.environ.get("ORCH_KEEP_RAW_MJPEG", "0") == "1"
 
-#: mux 成功后是否保留中间 wav（``-mic.wav`` / ``-aec.wav``）与 ``-raw.tsv``。
-#:
-#: 默认**删**：最终产物只有 ``-raw8.flac`` + ``-raw.mkv`` 两个文件。
-#: AEC 输出已经进了 mkv 音轨；单声道 mic 能从 8ch 离线还原（ch2-5 均值）。
-#: 没合成出 mkv 的会话（无摄像头 / 合成失败）会保留它们 —— 那时它们是
-#: 唯一的原始输入音频。
+#: mux 成功后是否保留**全部**中间 wav（``-mic.wav`` / ``-aec.wav``）与
+#: ``-raw.tsv``。默认只保留 ``-aec.wav``（见 `_KEEP_AEC`），mic 和 tsv 删。
+#: 设 ``ORCH_KEEP_WAV=1`` 可把 mic 也留下（逐样本对照 AEC 输入/输出）。
+#: 没合成出 mkv 的会话（无摄像头 / 合成失败）无论如何都会保留它们。
 _KEEP_WAV = os.environ.get("ORCH_KEEP_WAV", "0") == "1"
+
+#: mux 成功后是否保留 ``-aec.wav``（**AEC 之后的单声道 = ASR/Omni 的输入**）。
+#:
+#: 默认**保留**：mkv 里是 8ch 原始输入，要听"消完回声的 ASR 输入"得单独
+#: 混出来，而排查识别问题时最常问的就是它。``ORCH_KEEP_AEC=0`` 关掉。
+_KEEP_AEC = os.environ.get("ORCH_KEEP_AEC", "1") == "1"
 
 #: mux 成功后是否保留 ``-raw8.flac``（8 声道原始输入）。
 #:
-#: 默认**删**：它已经以 ``-c:a copy`` 进了 mkv 音轨，且删前会**解码校验**
-#: 采样数与录制时累计的一致（见 `mux_raw_video`）。校验不通过则无论这个
-#: 开关如何都保留 —— 唯一原始件不能因为"ffmpeg 说成功"就丢掉。
-_KEEP_RAW8 = os.environ.get("ORCH_KEEP_RAW8", "0") == "1"
+#: 默认**保留**：它与 mkv 音轨是同一份数据，但单独成文件才能直接抽通道/
+#: 测电平（``ffplay -af "pan=mono|c0=c6"``）。``ORCH_KEEP_RAW8=0`` 关掉。
+#: 删除前无论如何都会**解码校验**采样数与录制时累计的一致（见
+#: `mux_raw_video`）；校验不通过则无论开关如何都保留 —— 唯一原始件不能
+#: 因为"ffmpeg 说成功"就丢掉。
+_KEEP_RAW8 = os.environ.get("ORCH_KEEP_RAW8", "1") == "1"
 
 #: 复现文件（``-raw.mkv``）的音轨来源，见模块 docstring。
 #:
@@ -647,7 +657,11 @@ def mux_raw_video(prefix: str, sid: str, *,
                             sid, use_raw8.name, mb)
             except OSError as exc:
                 logger.warning("[%s] 删除 %s 失败：%s", sid, use_raw8.name, exc)
-        elif not raw8_verified and not raw8_samples:
+        elif raw8_verified:
+            logger.info("[%s] 保留 %s 作独立音轨（%.0fMB，校验通过；"
+                        "ORCH_KEEP_RAW8=0 可关）", sid, use_raw8.name,
+                        use_raw8.stat().st_size / 1e6)
+        elif not raw8_samples:
             logger.info("[%s] 离线补做：保留 %s（采样数无法精确校验）",
                         sid, use_raw8.name)
 
@@ -664,13 +678,26 @@ def mux_raw_video(prefix: str, sid: str, *,
             logger.warning("[%s] 删除 -raw.mjpeg 失败：%s", sid, exc)
     # 中间文件：音轨真的进了容器才删。若最后退化到「无音轨」那次尝试，
     # 这些 wav 就是唯一的音频 —— **绝不能删**。
-    if not _KEEP_WAV and audio_included:
+    #
+    # 默认保留 `-aec.wav`（= ASR/Omni 吃的音频）和 `-raw8.flac`（8ch 原始，
+    # 见 `_KEEP_RAW8`）—— 它们是最常被单独回放/测量的两条轨。mic 仍删：
+    # 8ch 的 ch2-5 均值能逐样本还原它；tsv 是 mkv 的帧索引，一并删。
+    if audio_included:
+        if _KEEP_WAV:
+            keep = {mic, aec, tsv}
+        else:
+            keep = {aec} if _KEEP_AEC else set()
         for p in (mic, aec, tsv):
+            if p in keep:
+                continue
             try:
                 if p.is_file():
                     p.unlink()
             except OSError as exc:
                 logger.warning("[%s] 删除中间文件 %s 失败：%s", sid, p, exc)
+        kept = [p.name for p in (mic, aec, tsv) if p in keep and p.is_file()]
+        if kept:
+            logger.info("[%s] 单独保留音频轨：%s", sid, "、".join(kept))
     elif not audio_included:
         logger.warning("[%s] ⚠️ mkv 没有音轨 —— 保留 mic/aec/tsv 原始件", sid)
     logger.info("[%s] ✅ 复现文件已生成：%s（%.1fMB，video=copy audio=%s，"

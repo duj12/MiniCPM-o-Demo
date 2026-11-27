@@ -156,6 +156,11 @@ export ORCH_STATE_SLOTS="${ORCH_STATE_SLOTS:-}"
 # 进程共用一个文件会互相覆盖对方新测到的 D（按 client_key 分键只在
 # 同一个进程内有效）。
 export ORCH_LOG_LEVEL="${ORCH_LOG_LEVEL:-info}"
+# 一场录制收尾后默认留三个文件（见 raw_dump 模块 docstring）：
+#   -raw.mkv     视频 + 8ch 原始音轨（replay 直接吃）
+#   -raw8.flac   同一份 8ch，单独成文件方便抽通道/量电平（ORCH_KEEP_RAW8=0 关）
+#   -aec.wav     AEC 之后的单声道 = ASR/Omni 的输入（ORCH_KEEP_AEC=0 关）
+# 客户端不送 8ch 时 mkv 音轨退回单声道 AEC，仍保留 -aec.wav。
 export ORCH_DUMP_AUDIO="${ORCH_DUMP_AUDIO:-$SHARED/orchdump/agv/s}"
 export ORCH_DELAY_STORE="${ORCH_DELAY_STORE:-$SHARED/orchdump/agv/delay.json}"
 LOG_FILE="${ORCH_LOG_FILE:-$REPO/orch106-agv-$PORT.log}"
