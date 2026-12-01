@@ -1680,8 +1680,13 @@ class OrchestratorReplayClient:
     async def send_video_face(self, jpeg: Optional[bytes]) -> None:
         if not jpeg:
             return
+        # ⚠️ **必须带 ctx_time**：缺了它服务端只能退回 ``clock.now()``
+        #    （100ms 粒度），25fps 的帧会两两撞在同一时刻 ⇒ 8773 实际只
+        #    看到 ~10Hz（实测回放 in=566/processed=227）。浏览器走的是
+        #    ``sendFrame({frameBase64, ctxTime})``，与此同语义。
         await self.ws.send(json.dumps({
             "type": "video_face", "frame_base64": b64bytes(jpeg), "t_ms": 0,
+            "ctx_time": self.clock.now(), "epoch": self.epoch,
         }, ensure_ascii=False))
         self.face_frames_sent += 1
 

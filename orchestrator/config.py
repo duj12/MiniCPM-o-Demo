@@ -404,6 +404,26 @@ class Settings:
     #: （``speaking=false``，人脸/身份仍工作）；``none`` = 停止发帧。
     face_audio_fallback: str = field(default_factory=lambda: os.environ.get(
         "ORCH_FACE_AUDIO_FALLBACK", "silence").strip().lower())
+    #: **唇动切分**：用 8773 的多模态「主说话人是否在说话」结论，在用户
+    #: 停下时给 ASR 发一次 ``is_speaking=false``，把当前 VAD 段提前收尾。
+    #: 纯 VAD 只管能量停顿：说完一句、背景有人马上接话时会把两句合成一段。
+    #:   ``off``    = 关闭（默认，行为与纯 VAD 逐字节一致）；
+    #:   ``shadow`` = 只记「本应切在何时」的日志，不发给 ASR（灰度观察）；
+    #:   ``apply``  = 真的切，后续音频走下一段识别。
+    #: 规则与三场录制的实测见 ``orchestrator/asr/lip_cut.py``。
+    lip_cut: str = field(default_factory=lambda: os.environ.get(
+        "ORCH_LIP_CUT", "off").strip().lower())
+    #: 武装条件：本 ASR 段内主说话人需持续说话多久才允许切（防背景人声）。
+    lip_cut_arm_ms: int = field(default_factory=lambda: int(os.environ.get(
+        "ORCH_LIP_CUT_ARM_MS", "240")))
+    #: 触发条件：武装后主说话人连续多久没说话就切。8773 自己已有
+    #: hold_frames=3（≈120ms）平滑，这里默认只加一帧去抖 —— 不能再叠长
+    #: 确认窗，否则会切进下一句（实测 f712：7.9s 干净、8.0s 切进笑声）。
+    lip_cut_silence_ms: int = field(default_factory=lambda: int(os.environ.get(
+        "ORCH_LIP_CUT_SILENCE_MS", "40")))
+    #: 切一次之后的冷却（毫秒），冷却期内不重复触发。
+    lip_cut_cooldown_ms: int = field(default_factory=lambda: int(os.environ.get(
+        "ORCH_LIP_CUT_COOLDOWN_MS", "800")))
     #: 录制时是否向客户端要 8 声道原始 PCM（存成 ``-raw8.flac``）。
     #:
     #: 与 ``face_pcm8`` 解耦：人脸要不要 PCM 是**算法**需求，转储要不要是

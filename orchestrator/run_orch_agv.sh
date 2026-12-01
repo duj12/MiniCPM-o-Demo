@@ -77,6 +77,21 @@ export ORCH_FACE_AUDIO_FALLBACK="${ORCH_FACE_AUDIO_FALLBACK:-silence}"
 # 决定要不要客户端送 8ch（dump_pcm8 默认 1），两者互不影响。
 export ORCH_FACE_PCM8="${ORCH_FACE_PCM8:-0}"
 export G1_FACE_DEBUG="${G1_FACE_DEBUG:-0}"
+# 唇动切分：8773 的多模态结论说「主说话人已停下」时，给 ASR 发一次
+# is_speaking=false，把当前 VAD 段提前收尾；后续音频走下一段识别。
+# 解决「说完一句、背景有人马上接话 → VAD 把两句合成一段」的问题。
+#   off    = 关闭（纯 VAD，行为不变）
+#   shadow = 只记「本应切在何时」的日志，不发给 ASR（灰度观察）
+#   apply  = 真的切，后续音频走下一段识别
+# ⚠️ 默认 shadow：2026-12-01 回放实测，8773 的 speaking 结论**随喂帧率
+#    变化**（同一段 02bf：25Hz 在 11.12s 收；12.5Hz 11.76s；8.3Hz 12.60s），
+#    而编排的有效帧率只有 ~10Hz（两帧里约一帧被跳帧），于是「说完了」晚
+#    ~1s 才到，切点会落进背景人的话里 —— 见 asr/lip_cut.py 的 2026-12-01
+#    记录。等有效帧率/结论时延解决后再把默认改成 apply。
+export ORCH_LIP_CUT="${ORCH_LIP_CUT:-shadow}"
+export ORCH_LIP_CUT_ARM_MS="${ORCH_LIP_CUT_ARM_MS:-240}"
+export ORCH_LIP_CUT_SILENCE_MS="${ORCH_LIP_CUT_SILENCE_MS:-40}"
+export ORCH_LIP_CUT_COOLDOWN_MS="${ORCH_LIP_CUT_COOLDOWN_MS:-800}"
 
 # 算法 AEC 的 D 必须按设备实测；250ms 只是占位，默认仍为浏览器 AEC。
 # AGV 设备首次接入后会自己测出 D 并写进下面的独立延迟记录文件。
@@ -182,6 +197,7 @@ echo "  端口            = $PORT" >&2
 echo "  Agent gRPC      = $ORCH_AGENT_GRPC（每会话独立 Interact）" >&2
 echo "  Omni            = $ORCH_OMNI_URL" >&2
 echo "  人脸            = ${ORCH_FACE_SERVICE_URL:-本地 .so（仅单会话）}（音频 = $ORCH_FACE_AUDIO，回退 = $ORCH_FACE_AUDIO_FALLBACK）" >&2
+echo "  唇动切分        = $ORCH_LIP_CUT（武装 ${ORCH_LIP_CUT_ARM_MS}ms / 静音 ${ORCH_LIP_CUT_SILENCE_MS}ms / 冷却 ${ORCH_LIP_CUT_COOLDOWN_MS}ms）" >&2
 echo "  python          = $PY" >&2
 echo "  音视频转储      = $ORCH_DUMP_AUDIO" >&2
 echo "  延迟记录        = $ORCH_DELAY_STORE" >&2

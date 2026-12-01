@@ -186,9 +186,18 @@ class AsrClient:
         self.partials = 0
         self.finals = 0
         self.turnsense_count = 0
+        self.cuts = 0
         # 时间戳换算：ASR 的毫秒时间戳是**相对流起点**的，
         # 这里记录流起点在会话采样轴上的位置。
         self.stream_t0: int = 0
+        #: 强制切分（唇动）之后，服务端**把时间轴归零**（下一段的
+        #: ``start_time`` 从 0 重新计）。这里记「最近一次切点在流内的毫秒」，
+        #: 后续消息的毫秒值要先加回它才是流内绝对时刻。
+        self._time_base_ms: int = 0
+        #: 是否已经请求「流结束」（``finish()``）。中途切分也会产生
+        #: ``is_final`` 消息，接收循环靠这个区分：只有流结束才退出。
+        self._ending = False
+        self._end_seen = False
 
     # ------------------------------------------------------------------ #
 
@@ -245,17 +254,45 @@ class AsrClient:
         """通知服务端音频结束（触发最终结果与 is_final）。"""
         if self.ws is None:
             return
+        self._ending = True
         await self.ws.send(json.dumps({"is_speaking": False}))
+
+    async def cut_segment(self) -> bool:
+        """让服务端在**当前 VAD 段**处收尾，后续音频继续识别。
+
+        等价于发一次 ``is_speaking=false``（协议本身没有"分段"消息），
+        区别只在客户端**不认为流结束**：返回的 ``is_final`` 由接收循环
+        吞掉并继续收下一段。
+
+        两个必须记下来的副作用：
+
+        · 服务端处理完已收到的全部音频后做 2pass-offline，并**把自己的
+          时间轴归零**（实测：切在 11.5s，下一段的 ``start_time`` 是
+          30ms 而不是 11530ms）。所以把「已送采样数」记为新的时间基准，
+          ``ms_to_sample`` 会把之后的消息加回这段偏移。
+        · ``samples_sent`` 就是切点：WS 有序，服务端按序处理，切分消息
+          到达时它手里的音频恰好是前 ``samples_sent`` 个采样。
+        """
+        if self.ws is None:
+            return False
+        self._time_base_ms = self.samples_sent * 1000 // SR
+        await self.ws.send(json.dumps({"is_speaking": False}))
+        self.cuts += 1
+        logger.info("ASR 段强制收尾（唇动切分 #%d，切点 %.2fs）",
+                    self.cuts, self._time_base_ms / 1000.0)
+        return True
 
     # ------------------------------------------------------------------ #
 
     def ms_to_sample(self, ms: float) -> int:
         """ASR 的毫秒时间戳 → 会话采样轴索引。
 
-        ⚠️ ASR 的时间戳原点是其**流起点**。调用方需在会话开始时用
-        ``stream_t0`` 标注该起点在会话轴上的位置。
+        ⚠️ ASR 的时间戳原点是其**流起点**；但**每次强制切分后服务端会把
+        时间轴归零**（见 ``cut_segment``），所以要加上最近一次切点的偏移。
+        调用方在会话开始时用 ``stream_t0`` 标注流起点在会话轴上的位置。
         """
-        return self.stream_t0 + int(round(ms * SR / 1000.0))
+        return self.stream_t0 + int(round(
+            (self._time_base_ms + ms) * SR / 1000.0))
 
     async def recv_loop(self, on_message: Callable[[dict], None]) -> None:
         """接收循环。``on_message(parsed_dict)`` 对每条 JSON 消息回调。
@@ -281,16 +318,36 @@ class AsrClient:
                 elif mode.startswith("2pass-offline"):
                     self.finals += 1
 
+                # ⚠️ ``is_final`` 有两种来源：流结束（``finish()``），
+                #    以及**中途强制切分**（``cut_segment()``，唇动切分）。
+                #    后者之后连接继续可用，接收循环**不能退出** —— 早先
+                #    这里无条件 return，切一次就会把整个 ASR 接收循环停掉，
+                #    现象是「第一句之后 ASR 状态永久冻结」，而且没有任何日志。
+                cut_final = bool(msg.get("is_final")) and not self._ending
+                if cut_final and not str(msg.get("text") or "").strip():
+                    # 空的收尾帧：切分正好落在段末（VAD 已经关过这一段）。
+                    # 不喂 tracker —— 它会按「流结束」把状态清零，把刚推给
+                    # IC 的高置信快照（完=HIGH）抹掉。
+                    logger.debug("ASR 空收尾帧（中途切分，段已关闭）：跳过")
+                    continue
+
                 # 先归纳状态再回调 —— 这样 on_message 里读 ``asr.state``
                 # 拿到的必然是与本条消息同步的快照。
                 self._tracker.update(msg)
                 on_message(msg)
 
                 if msg.get("is_final"):
+                    if cut_final:
+                        logger.info(
+                            "ASR 段收尾（中途切分 #%d）: text=%r（继续接收）",
+                            self.cuts, (msg.get("text") or "")[:30])
+                        continue
                     logger.info(
-                        "ASR 流结束: partials=%d finals=%d turnsense=%d",
+                        "ASR 流结束: partials=%d finals=%d turnsense=%d cuts=%d",
                         self.partials, self.finals, self.turnsense_count,
+                        self.cuts,
                     )
+                    self._end_seen = True
                     return
         except websockets.ConnectionClosed as exc:
             if not self.closed:
@@ -323,11 +380,10 @@ class AsrClient:
         except Exception as exc:  # noqa: BLE001
             logger.debug("ASR 发送 is_speaking=false 失败（忽略）: %s", exc)
             return False
-        # 轮询等 is_final（recv_loop 在收到时会把 finals 加一）
+        # 轮询等**流结束**的 is_final（中途切分的 final 不算，见 recv_loop）
         t0 = time.monotonic()
-        target = self.finals + 1
         while time.monotonic() - t0 < timeout:
-            if self.finals >= target:
+            if self._end_seen:
                 logger.info("ASR 已收到最终结果（%.1fs）", time.monotonic() - t0)
                 return True
             await asyncio.sleep(0.1)
