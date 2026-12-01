@@ -29,6 +29,9 @@ class AgentClient:
         self._active = None
         self._accept_text = self._text_done = self._ended = False
         self._vision = ""
+        # 变成 pending_announce 时的 ci/epoch。之后的 ANSWER 会换 epoch，
+        # INSERT 和这段正文仍走这里，直到这个回合自己把 pending 清掉。
+        self._release = None
         self._pending_acks = defaultdict(deque)
         self.error = None
 
@@ -107,7 +110,12 @@ class AgentClient:
                 self._ended = False
             if kind == "end":
                 self._vision = ""
+                self._release = None
             ci, epoch = self._active, self._epoch
+            if kind in ("insert", "yield") and self._release is not None:
+                ci, epoch = self._release
+            if kind == "yield":
+                self._release = None
             msg = pb.AgentAction(act=act, session_id=self.session_id, ci=ci,
                                  epoch=epoch, transcript=transcript, vlm=self._vision if kind == "vision" else "")
             for key in ("identity_id", "display_name", "language", "app_id", "ai_intent", "ai_style"):
@@ -152,11 +160,17 @@ class AgentClient:
         try:
             for event in self._call:
                 with self._lock:
-                    if (event.session_id != self.session_id or event.ci != self._active
-                            or event.epoch != self._epoch or self._closed):
+                    if event.session_id != self.session_id or self._closed:
+                        continue
+                    pair = (event.ci, event.epoch)
+                    if pair != (self._active, self._epoch) and pair != self._release:
                         continue
                     envelope = {"ci": event.ci, "epoch": event.epoch}
                     payload = event.WhichOneof("payload")
+                    if payload == "state":
+                        status_name = (pb.AgentState.Status.Name(event.state.status)
+                                       if event.state.HasField("status") else None)
+                        self.observe_status(event.ci, event.epoch, status_name)
                     if payload == "text":
                         if not self._accept_text or self._text_done:
                             continue
@@ -208,11 +222,22 @@ class AgentClient:
                 if not self._closed:
                     self._emit({"type": "agent.disconnect", "error": self.error})
 
+    def observe_status(self, ci, epoch, status) -> None:
+        """记下或清掉待放行回合。只有该回合自己的状态能清掉记号。"""
+        with self._lock:
+            name = str(status or "").upper()
+            pair = (ci, epoch)
+            if name == "PENDING_ANNOUNCE":
+                self._release = pair
+            elif self._release == pair:
+                self._release = None
+
     def is_current(self, event: dict, *, text: bool = False) -> bool:
         with self._lock:
+            pair = (event.get("ci"), event.get("epoch"))
             return (not self._closed and not self._failed
                     and event.get("connection_id", self.connection_id) == self.connection_id
-                    and event.get("ci") == self._active and event.get("epoch") == self._epoch
+                    and (pair == (self._active, self._epoch) or pair == self._release)
                     and event.get("revision", self._revision) == self._revision
                     and (not text or self._accept_text))
 
