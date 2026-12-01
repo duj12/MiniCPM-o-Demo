@@ -1619,6 +1619,8 @@ async function startCapture() {
   // 重采样到 ctx.sampleRate。但如果 context 一直是 suspended（iOS 需要
   // 用户手势），就会「有字幕没声音」。
   audioCtx = new AudioContext({ sampleRate: 16000 });
+  // 新 context 的 currentTime 从 0 重新走，旧插值基准必须作废
+  _ctxClock = null;
   // AudioContext 代号：服务端靠它丢弃"换 context 之前"的锚点
   // （重建后 currentTime 归零，混用会让时钟映射彻底跑偏）。
   audioEpoch = (Date.now() % 2147483647) || 1;
@@ -1879,6 +1881,35 @@ async function startCapture() {
   if (_videoTimer) { clearInterval(_videoTimer); _videoTimer = null; }
   if (_linkTimer) { clearInterval(_linkTimer); _linkTimer = null; }
   let _videoSkipped = 0, _videoFrames = 0;
+
+  /** 抓帧用的 AudioContext 时刻 —— 在两次钟跳变之间用墙钟插值。
+   *
+   *  ⚠️ Android 某些设备的 `AudioContext.currentTime` 是**按 ~80ms 步进**
+   *  的（实测 16000Hz 下正好 1280 采样：0.08/0.08/0.08…）。直接拿来给
+   *  每帧打时间戳 ⇒ 2~4 帧共用一个时刻：服务端录制看起来只有 ~10fps，
+   *  人脸线程的单调保护还会丢掉一半以上的帧。服务端再精确的映射也救不
+   *  回来 —— 信息在客户端就丢了。
+   *
+   *  这里不改变**长期速率**（每次钟跳变都重锚到 raw），只把两次跳变之间
+   *  的空白用 `performance.now()` 填成毫秒级；并且保证单调不倒退。
+   */
+  let _ctxClock = null;              // {raw, base, wall}
+  function smoothCtxNow() {
+    if (!audioCtx) return 0;
+    const raw = audioCtx.currentTime;
+    const wall = performance.now();
+    if (!_ctxClock) {
+      _ctxClock = { raw: raw, base: raw, wall: wall };
+      return raw;
+    }
+    if (raw !== _ctxClock.raw) {
+      const est = _ctxClock.base + (wall - _ctxClock.wall) / 1000;
+      // 钟跳变是唯一权威，但墙钟外推偶尔会跑在前面（更新间隔 >80ms）——
+      // 取大值保证不倒退；偏差有界（一个量子），不会累积。
+      _ctxClock = { raw: raw, base: Math.max(raw, est), wall: wall };
+    }
+    return _ctxClock.base + (wall - _ctxClock.wall) / 1000;
+  }
   function startVideoCapture() {
     if (_videoTimer) return;
     // ⚠️ **自排程的链**，不是 setInterval：下一帧的起点按"上一帧真正
@@ -1899,7 +1930,9 @@ async function startCapture() {
       const t0 = Date.now();
       // ⚠️ ctx_time 必须在**抓帧这一刻**取：编码回调可能晚 10~30ms，
       //    用回调时刻会让每帧的落位都系统性偏晚。
-      const ctxAt = audioCtx ? audioCtx.currentTime : 0;
+      // ⚠️ 用 smoothCtxNow() 而不是 audioCtx.currentTime：后者在这类
+      //    Android 设备上按 ~80ms 步进，25fps 的帧会两两撞在一起。
+      const ctxAt = smoothCtxNow();
       const shot = grab(VIDEO_BOX_W, VIDEO_BOX_H);
       if (!shot) {
         _videoTimer = setTimeout(videoTick, VIDEO_TICK_MS);
