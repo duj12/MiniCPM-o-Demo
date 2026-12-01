@@ -90,13 +90,26 @@ _PCM8_BACKLOG_SLICES = 6
 _PCM8_MAX_SAMPLES = 16000
 _PCM8_MAX_BYTES = _PCM8_MAX_SAMPLES * 8 * 2
 
-#: WAV 模式（8773 CAST-ASD）：每帧带一片 **40ms 单声道 16-bit WAV**。
-#: 与 8PCM 的节奏完全一致（640 采样/帧 ⇒ 25fps 时供给=需求）。
+#: WAV 模式（8773 CAST-ASD）：每帧携带「**从游标到本帧时刻为止**」的音频，
+#: 而不是固定一片 40ms。固定切片等价于假定「视频严格 25fps ⇒ 每帧消耗
+#: 一片，供给(=1x 实时音频)与需求相等」—— AGV 实测不成立：8773 单次
+#: ``/face/detect`` ≈80ms，人脸线程只有 12~17Hz，固定切片会让缓冲每秒
+#: 涨 ~0.5s，约 10s 顶到上限后声画错位数秒，CAST-ASD 一直判 SILENT，
+#: IC 的嘴动主体闸门（``speech_is_subject``）于是把整轮话静默 HOLD
+#: （2026-12-01 8103「不回复」的根因）。按帧时刻取音频后，消耗恒等于
+#: 1x 音频产出（25fps 时仍恰好 640 采样/帧，与旧行为逐字节相同），
+#: 低帧率时每帧自动多带一些；契约允许单块 1~16000 采样
+#: （见 docs/CLIENT_INTEGRATION_CASTASD.md §3）。
+_WAV_MAX_CHUNK_SAMPLES = 16000
+
+#: AEC 断流时补的静音长度（40ms 一片）—— 只用于喂门控，不决定「带多少」。
 _WAV_SLICE_SAMPLES = 640
 _WAV_SLICE_BYTES = _WAV_SLICE_SAMPLES * 2
 
-#: WAV 缓冲积压上限（秒）。超过丢最旧的整采样 —— 会破坏块间连续，
-#: 由 422/409 触发的 ``_resync_audio`` 重建会话兜底（与 8PCM 同策略）。
+#: WAV 缓冲积压上限（秒）。上面的「一次带走」让正常情况根本积压不起来；
+#: 只有人脸线程被拖住（8773 卡顿/超时）才会到上限。到时不再静默丢最旧音频
+#: （那会让声画错位却仍发连续时间戳），而是标记重同步：下一帧先
+#: ``/face/close`` 重建会话、游标归零。
 _WAV_MAX_PENDING_S = 5.0
 
 #: 待发帧队列上限（≈1.6s @25fps）。AEC 输出比视频晚 ~250ms，正常积压 ~6 帧；
@@ -192,6 +205,8 @@ class RemoteFaceProvider:
         self._wav_last_feed = time.monotonic()
         self._wav_warned_empty = False
         self._wav_starved = False
+        #: 积压顶到上限 ⇒ 音频内容已和游标脱节，必须重开会话（见常量注释）。
+        self._wav_need_resync = False
         self.wav_blocks = 0
         self.wav_frames_dropped = 0
 
@@ -491,19 +506,36 @@ class RemoteFaceProvider:
             self._wav_buf += pcm
             cap = int(_WAV_MAX_PENDING_S * 16000) * 2
             if len(self._wav_buf) > cap:
+                # 丢弃会让缓冲里的音频与 ``_wav_cursor``（服务端时间轴）脱节，
+                # 而时间戳仍按游标连续 —— 声画静默错位。标记重同步，由人脸
+                # 线程在下一帧先 ``/face/close`` 重建会话。这里还额外截一下，
+                # 免得重同步前缓冲无限长。
                 del self._wav_buf[:len(self._wav_buf) - cap]
-                self._warn_limited("WAV 积压超过 %.0fs —— 丢弃最旧音频",
+                self._wav_need_resync = True
+                self._warn_limited("WAV 积压超过 %.0fs —— 将重建人脸会话",
                                    _WAV_MAX_PENDING_S)
         self._wav_last_feed = time.monotonic()
         self._wav_starved = False
 
     def _offer_wav(self, jpeg: bytes, t: int) -> Optional[FaceObservation]:
-        """把帧放进待配对队列，再尽量把「帧 + 它那一片音频」成对发出。
+        """把帧放进待配对队列，再尽量把「帧 + 它时刻之前的音频」成对发出。
+
+        每帧带的音频 = 画面上次发送到**本帧时刻**之间的那一段（≤1s）：
+        消耗 = 音频 1x 产出，与视频帧率无关。固定 40ms/帧的旧做法在
+        帧率 <25fps 时会让缓冲单调积压，最终声画错位
+        （见 ``_WAV_MAX_CHUNK_SAMPLES`` 注释）。
 
         返回**本次真正发出**的帧的观测（可能不是入参这一帧：音频晚到时
         先发队头那些）。一帧都没发出去 ⇒ ``None``（行为与 8768 缺 PCM 时
         一致：Skip，不拿旧片/旧帧凑数）。
         """
+        # 积压顶到上限：音频内容已和游标脱节，先重开会话（游标归零）再推。
+        if self._wav_need_resync:
+            self._wav_need_resync = False
+            try:
+                self._resync_pcm8()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WAV 积压重同步失败（继续尝试）：%s", exc)
         # 单调保护：视频时间戳倒退/重复（换 epoch、前端补发）只会有害
         if self._wav_frames and t <= self._wav_frames[-1][1]:
             self.wav_frames_dropped += 1
@@ -524,7 +556,7 @@ class RemoteFaceProvider:
                 break
             with self._wav_lock:
                 avail = len(self._wav_buf)
-            if avail < _WAV_SLICE_BYTES:
+            if avail < 2:
                 if self._wav_frames and self.wav_fallback == "silence" \
                         and time.monotonic() - self._wav_last_feed > _WAV_STARVE_S:
                     # AEC 断流：补一片静音保持 25Hz 契约（speaking 必然
@@ -546,14 +578,30 @@ class RemoteFaceProvider:
         return last
 
     def _send_wav(self, jpeg: bytes, frame_t: int) -> Optional[FaceObservation]:
-        """发一对（帧 + 下一片 40ms WAV），时间戳全由游标推出。"""
+        """发一帧 + 「游标到本帧时刻」之间的音频（≤1s），时间戳全由游标推出。
+
+        取多少 = ``frame_t - 游标``（两者同在会话采样轴，0 = 首块音频首采样）。
+        服务端只要求「块间连续 + 因果（``wav_end_us <= timestamp_us``）」，
+        不要求每块固定 40ms，因此帧率低时每帧自然多带一点，而 25fps 时
+        仍恰好 640 采样/帧 —— 消耗恒等于 1x 音频产出，缓冲不会积压。
+        音频晚到时 ``avail`` 不够就只带现有的，剩下的留给下一帧。
+        """
+        need = int(frame_t) - self._wav_cursor
+        if need < 1:
+            # 本帧时刻之前没有未发送的音频（会话首帧 t=0、或时间戳没前进）：
+            # 发 1 个采样没有意义，还会把后续窗口切成 639，直接跳过这一帧。
+            return None
+        need = min(need, _WAV_MAX_CHUNK_SAMPLES)
         with self._wav_lock:
-            if len(self._wav_buf) < _WAV_SLICE_BYTES:
+            avail = len(self._wav_buf) // 2
+            if avail < 1:
                 return None
-            buf = bytes(self._wav_buf[:_WAV_SLICE_BYTES])
-            del self._wav_buf[:_WAV_SLICE_BYTES]
+            n_samples = min(avail, need)
+            n_bytes = n_samples * 2
+            buf = bytes(self._wav_buf[:n_bytes])
+            del self._wav_buf[:n_bytes]
         start_us = _samples_to_us(self._wav_cursor)
-        end_us = _samples_to_us(self._wav_cursor + _WAV_SLICE_SAMPLES)
+        end_us = _samples_to_us(self._wav_cursor + n_samples)
         payload = {
             "session_id": self.session_id,
             # 与 8PCM 同口径：帧时间戳 = 音频末端 ⇒ wav_end_us == timestamp_us，
@@ -567,13 +615,13 @@ class RemoteFaceProvider:
             resp = self._post("/face/detect", payload)
         except (RemoteFaceError, socket.timeout, TimeoutError, OSError,
                 http.client.HTTPException) as exc:
-            # 失败：这一片音频放回缓冲头（保持连续），帧丢弃
+            # 失败：这段音频放回缓冲头（保持连续），帧丢弃
             with self._wav_lock:
                 self._wav_buf[:0] = buf
             self._on_frame_error(exc)
             return None
 
-        self._wav_cursor += _WAV_SLICE_SAMPLES
+        self._wav_cursor += n_samples
         self._last_ts_us = end_us
         self.frames_sent += 1
         self.wav_blocks += 1
@@ -597,6 +645,7 @@ class RemoteFaceProvider:
         with self._wav_lock:
             self._wav_buf.clear()
         self._wav_cursor = 0
+        self._wav_need_resync = False
         self._wav_frames.clear()
         self._wav_last_feed = time.monotonic()
         self._last_ts_us = 0

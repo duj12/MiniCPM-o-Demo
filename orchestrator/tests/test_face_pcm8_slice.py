@@ -17,6 +17,8 @@
   · 送出字节按序拼起来 == 输入流的前缀（不重不漏）
   · 帧时间戳与 PCM 窗口严格首尾相接（服务端靠这个判定连续）
   · 视频慢于音频（20fps）时：一次多取排水，积压有界
+  · 视频只有 12.5fps（AGV 实测，8773 单次 detect ≈80ms）：每帧按帧时刻
+    多带一些，音频供给=消耗，不积压、不触发重同步
   · 音频中断后：缓冲空了就不再发（缺 PCM 的 detect 会被 422）
 
     python -m orchestrator.tests.test_face_pcm8_slice
@@ -153,8 +155,8 @@ def wav_windows(sent):
         # 要求 2：块间首尾相接（误差 ≤ 1µs，这里恒为 0）
         if prev_end is not None and start_us != prev_end:
             bad += 1
-        # 时长与采样数一致
-        if end_us - start_us != n * 1_000_000 // SR:
+        # 时长与采样数一致（时间戳按累计采样向下取整，允许 1µs 误差）
+        if abs((end_us - start_us) - n * 1_000_000 // SR) > 1:
             bad += 1
         prev_end = end_us
         sizes.append(n)
@@ -237,6 +239,18 @@ def main() -> None:
     tail = wav_pcm(sent[-1])
     check(len(tail) == rpmod._WAV_SLICE_SAMPLES and not tail.any(),
           "断流那帧带的是全零静音 WAV")
+
+    print("⑧ wav：视频只有 12.5fps（AGV 实测）→ 每帧多带，不积压")
+    prov, sent, stream = drive_wav(80, 10_000)
+    sizes, joined, bad = wav_windows(sent)
+    backlog = len(prov._wav_buf) // 2
+    check(bad == 0, f"时间轴连续（错 {bad} 处）")
+    check(max(sizes) <= rpmod._WAV_MAX_CHUNK_SAMPLES,
+          f"单请求不超 1s（最大 {max(sizes)} 采样）")
+    check(np.array_equal(joined, stream[:len(joined)]), "不重不漏")
+    check(backlog <= 2 * BLOCK_SAMPLES,
+          f"稳态积压 ≤ 2 块（{backlog} 采样）")
+    check(not prov._wav_need_resync, "没有触发重同步")
 
     print()
     if _failures:

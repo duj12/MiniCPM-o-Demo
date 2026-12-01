@@ -1040,8 +1040,9 @@ class OrchestratorSession:
             return
         if not getattr(self, "_face_mono_logged", False):
             self._face_mono_logged = True
-            logger.info("[%s] 唇动音频 = AEC 后单声道（wav 模式，"
-                        "640 采样/帧 ⇒ 25Hz）", self.session_id)
+            logger.info("[%s] 唇动音频 = AEC 后单声道（wav 模式："
+                        "每帧带走自上次发送以来累积的音频，≤1s/帧）",
+                        self.session_id)
         prov.set_wav_mono(seg)
 
     # ------------------------------------------------------------------ #

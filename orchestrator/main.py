@@ -611,8 +611,9 @@ def _preflight_remote_face(cfg: Settings) -> bool:
                 "—— 该地址很可能不是 8773，唇动会退化",
                 cfg.face_service_url, contract, fmt)
         else:
-            logger.info("人脸 wav 门控 = 开：每次 detect 带 40ms AEC 单声道 WAV"
-                        "（8773 CAST-ASD，%s）", body.get("model"))
+            logger.info("人脸 wav 门控 = 开：每次 detect 带「上次发送后累积的」"
+                        "AEC 单声道 WAV（≤1s，随帧携带；8773 CAST-ASD，%s）",
+                        body.get("model"))
     return True
 
 
