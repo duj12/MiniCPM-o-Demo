@@ -33,6 +33,11 @@ ANCHOR_WINDOW = 32
 ANCHOR_SLOPE_TOL = 2e-3
 # 拟合残差上限（ms）。超过说明锚点根本不在一条直线上 —— 不能用。
 ANCHOR_RESIDUAL_MS = 20.0
+# 宽松映射（视频帧时刻专用）的锚点新鲜度上限（s）：音频断流后不再外推。
+ANCHOR_LOOSE_TTL_S = 2.0
+# 宽松映射允许偏离「已 ingest 采样数」的最大距离（s）。ctx 误差只该是几十
+# ms；跑出去说明锚点本身不可信，宁可退回 clock.now()。
+ANCHOR_LOOSE_WINDOW_S = 2.0
 
 
 class Anchor(NamedTuple):
@@ -79,7 +84,8 @@ class SampleClock:
     （见 ``record_anchor`` / ``ctx_to_sample``），这是参考轨精确落位的依据。
     """
 
-    __slots__ = ("sr", "_t", "_t_wall0", "_anchors", "_epoch", "_fit")
+    __slots__ = ("sr", "_t", "_t_wall0", "_anchors", "_epoch", "_fit",
+                 "_loose_off")
 
     def __init__(self, sr: int = SR) -> None:
         self.sr = sr
@@ -92,6 +98,8 @@ class SampleClock:
         self._anchors: Deque[Anchor] = deque(maxlen=ANCHOR_WINDOW)
         self._epoch: Optional[int] = None
         self._fit: Optional[Tuple[float, float]] = None
+        # 宽松映射的偏移缓存（标称斜率 + 偏移中位数），每来一个锚点作废
+        self._loose_off: Optional[float] = None
 
     def start(self) -> None:
         """锚定墙钟起点（收到第一块音频时调用）。"""
@@ -183,10 +191,12 @@ class SampleClock:
         self._anchors.append(Anchor(ctx=float(ctx_time), sample=int(sample),
                                     wall=time.monotonic()))
         self._fit = None
+        self._loose_off = None
 
     def clear_anchors(self) -> None:
         self._anchors.clear()
         self._fit = None
+        self._loose_off = None
 
     def _ensure_fit(self) -> Optional[Tuple[float, float]]:
         """拟合 ``sample ≈ a·ctx + b``，返回 (a, b)；不可信时返回 None。
@@ -247,6 +257,44 @@ class SampleClock:
             return None
         a, b = fit
         return int(round(a * ctx_time + b))
+
+    def ctx_to_sample_loose(self, ctx_time: float,
+                            epoch: int = 0) -> Optional[int]:
+        """视频帧时刻专用的**宽松**换算：标称斜率 + 偏移中位数。
+
+        与 :meth:`ctx_to_sample` 的唯一区别是**不做残差门**。
+
+        为什么需要：AEC 要求 ±5ms，用 20ms 残差门把不可信的映射挡在外面
+        是对的；但视频帧时间戳只需要「单调 + 25fps 粒度」，绝对偏移偏
+        几十 ms 完全无所谓。AlsaServer 音频路径的 ``ctx_time`` 是用「设备
+        时间戳 + 到达墙钟」反推出来的（页面 ``alsaCtxTimeOf``），网络到达
+        抖动几十 ms 直接进锚点 ⇒ 严格拟合永远被拒 ⇒
+        ``Session._frame_time_ms`` 退回 ``clock.now()``（只由 100ms 音频块
+        推进）⇒ 每 2~4 帧共用一个时间戳：录制看起来只有 10fps，人脸线程
+        的单调保护还会丢掉 ~60% 的帧（8773 实际只拿到 ~10Hz）。
+
+        中位数对少数离群锚点稳健；32 个锚点的偏移取中位后，抖动只剩几
+        ms，远小于 40ms 的帧间隔 —— 所以时间轴仍然单调、粒度是采样级。
+        """
+        if epoch and self._epoch is not None and epoch != self._epoch:
+            return None
+        n = len(self._anchors)
+        if n < 3:
+            return None
+        # 锚点必须新鲜：音频断流后继续外推会让时间轴越跑越偏
+        if time.monotonic() - self._anchors[-1].wall > ANCHOR_LOOSE_TTL_S:
+            return None
+        if self._loose_off is None:
+            offs = sorted(an.sample - self.sr * an.ctx
+                          for an in self._anchors)
+            self._loose_off = offs[len(offs) // 2]
+        s = self.sr * ctx_time + self._loose_off
+        # 夹到「已 ingest 采样数」附近：ctx 误差只该是几十 ms，跑出去说明
+        # 锚点不可信 —— 宁可让调用方退回 clock.now()
+        now = self.now()
+        lo = now - ANCHOR_LOOSE_WINDOW_S * self.sr
+        hi = now + ANCHOR_LOOSE_WINDOW_S * self.sr
+        return int(round(min(max(s, lo), hi)))
 
     def ctx_now_estimate(self) -> Optional[float]:
         """估算浏览器**此刻**的 AudioContext 时刻。

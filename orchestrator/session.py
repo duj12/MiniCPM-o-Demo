@@ -331,6 +331,8 @@ class OrchestratorSession:
         self._paused_evt: Dict[str, asyncio.Event] = {}
         self.anchor_source = "none"      # ack | predicted | none
         self.anchor_delta_ms = 0.0
+        # 视频帧时刻是否已经退到宽松映射（每会话只记一次 INFO，避免刷屏）
+        self._ts_loose_logged = False
         # 播放提前量（前端起播预留的时间）—— 校准时要从中扣除
         _pd = config.get("playback_delay_ms")
         self.playback_delay_ms = int(200 if _pd is None else _pd)
@@ -970,8 +972,9 @@ class OrchestratorSession:
         锚点拟合（`record_anchor` / `ctx_to_sample`）换算到会话采样轴，
         精度是**采样级**的，不受音频块粒度影响。
 
-        锚点还没建立（会话刚开头的几十毫秒）时退回 `clock.now()` ——
-        此时音频也才刚开始，两者差别在 100ms 以内，可接受。
+        严格拟合不成形时先退**宽松映射**（标称斜率 + 偏移中位数，仍是采样
+        级粒度）；连锚点都没有（会话刚开头的几十毫秒、音频断流）才退回
+        `clock.now()` —— 此时音频也才刚开始，两者差别在 100ms 以内。
         """
         s = None
         if ctx_time > 0:
@@ -979,6 +982,24 @@ class OrchestratorSession:
                 s = self.clock.ctx_to_sample(ctx_time, epoch)
             except Exception:  # noqa: BLE001
                 s = None
+            if s is None:
+                # ⚠️ **严格拟合被拒时不能退回 `clock.now()`**：它只由 100ms
+                #    的音频块推进，2~4 帧会拿到同一个时刻 —— 录制退化成
+                #    10fps，人脸线程的单调保护还会丢掉一半以上的帧。
+                #    AlsaServer 路径的 ctx 有几十 ms 网络抖动，残差门
+                #    永远过不了（`锚点=predicted, 残差=-1.0ms`），正是
+                #    这台 AGV 的症状。退回宽松映射：标称斜率 + 偏移中位数，
+                #    便宜且单调（见 `SampleClock.ctx_to_sample_loose`）。
+                try:
+                    s = self.clock.ctx_to_sample_loose(ctx_time, epoch)
+                except Exception:  # noqa: BLE001
+                    s = None
+                if s is not None and not self._ts_loose_logged:
+                    self._ts_loose_logged = True
+                    logger.info(
+                        "[%s] 视频帧时刻改用宽松映射（标称斜率+偏移中位数）—— "
+                        "ctx 严格拟合残差超门，否则会退化成 100ms 粒度",
+                        self.session_id)
         if s is None:
             s = self.clock.now()
         # ⚠️ **别让负数溜进去**：早于第一个锚点的 `ctx_time` 会被拟合直线
