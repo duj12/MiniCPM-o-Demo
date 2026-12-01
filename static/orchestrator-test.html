@@ -1619,8 +1619,10 @@ async function startCapture() {
   // 重采样到 ctx.sampleRate。但如果 context 一直是 suspended（iOS 需要
   // 用户手势），就会「有字幕没声音」。
   audioCtx = new AudioContext({ sampleRate: 16000 });
-  // 新 context 的 currentTime 从 0 重新走，旧插值基准必须作废
-  _ctxClock = null;
+  // ⚠️ 不要在这里重置 `_ctxClock`：它在本函数**后面**才用 `let` 声明
+  //    （见抓帧那段），提前引用是 TDZ 错误，会让 startCapture 整个抛掉、
+  //    点「开始会话」毫无反应。本来也不需要重置 —— 每次 startCapture
+  //    走到声明处都会重新初始化为 null。
   // AudioContext 代号：服务端靠它丢弃"换 context 之前"的锚点
   // （重建后 currentTime 归零，混用会让时钟映射彻底跑偏）。
   audioEpoch = (Date.now() % 2147483647) || 1;
