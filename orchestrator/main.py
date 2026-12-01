@@ -998,6 +998,34 @@ async def dispatch(sess: OrchestratorSession, msg: dict) -> None:
         if raw is None:
             return
         await sess.on_video_omni(raw, msg.get("t_ms", 0))
+    elif t == "client_stats":
+        # 客户端每 5s 一条的采集健康度。现场没有 console —— 音频到底丢在
+        # AlsaServer、主线程还是上行积压，只能靠这些数在服务端日志里判定：
+        #   rtf < 1        ⇒ 单位墙钟采到的音频不足（ASR/唇动都在慢放）
+        #   seq_gaps 涨    ⇒ AlsaServer → 浏览器 真丢帧
+        #   ws_buffered 大 ⇒ 上行积压，音频排在视频帧后面一起迟到
+        #   audio_only     ⇒ 视频已停，此时的 rtf 是"纯音频"的真实能力
+        try:
+            rtf = float(msg.get("rtf") or 0.0)
+            rate = float(msg.get("chunk_rate") or 0.0)
+            gaps = int(msg.get("seq_gaps") or 0)
+            lag = int(msg.get("rx_lag_ms") or 0)
+            sent = int(msg.get("frames_sent") or 0)
+            skipped = int(msg.get("frames_skipped") or 0)
+            buf = int(msg.get("ws_buffered") or 0)
+            tick = int(msg.get("video_tick_ms") or 0)
+            only = bool(msg.get("audio_only"))
+            seen = int(msg.get("samples_seen") or 0)
+        except (TypeError, ValueError):
+            logger.debug("client_stats 字段非法：%r", msg)
+            return
+        logger.info(
+            "[%s] 客户端统计: rtf=%.2f 块率=%.1f/s 丢帧=%d 滞后=%dms "
+            "视频累计=%d(跳过%d, %dms/帧)%s 上行积压=%.0fKB 客户端采样=%d"
+            "（服务端 clock=%.1fs）",
+            sess.session_id, rtf, rate, gaps, lag, sent, skipped, tick,
+            " [仅音频]" if only else "", buf / 1024.0, seen,
+            sess.clock.seconds())
     elif t == "playback":
         # ⚠️ `sample_offset` 必须传下去 —— 它是前端报的「**实际播出**了
         # 多少采样」，是参考轨唯一可靠的观测值。早先这里漏传，服务端只能

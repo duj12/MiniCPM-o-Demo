@@ -185,6 +185,13 @@
         <input type="checkbox" id="rawRec" checked>
         <span>录制原始视频（服务端落盘，供离线复现）</span>
       </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0">
+        <!-- 诊断用：停掉视频抓帧，单独看音频能否跑满实时。
+             实时率 ≈100% ⇒ 之前是视频在抢主线程；仍只有 50~70% ⇒
+             AlsaServer/设备侧本身采样不足。会话中勾选/取消立即生效。 -->
+        <input type="checkbox" id="audioOnly">
+        <span>只发音频（诊断：停视频，看音频实时率）</span>
+      </label>
       <label style="display:block;margin:8px 0">
         感知模式：
         <!-- ⚠️ 会话开始时声明，整场不变（不是交互阶段）。值必须与
@@ -1522,7 +1529,22 @@ function setCamState(state, msg) {
 //    （函数作用域），Stop 时 `clearInterval(_videoTimer)` 直接抛
 //    ReferenceError —— 后面的 `session.stop()` 根本没执行，停在页面上
 //    看就是"点了停止没反应"。
-let _videoTimer = null, _linkTimer = null;
+let _videoTimer = null, _linkTimer = null, _healthTimer = null;
+//: 诊断开关：只发音频、停视频（见 #audioOnly）。视频抓帧在 startVideoCapture
+//: 的定时链里检查它，所以中途勾选也能立刻停，不必重启会话。
+let _audioOnly = false;
+
+/** 「只发音频」复选框 —— 立即生效（不停会话）。 */
+function initAudioOnlyToggle() {
+  const el = $('audioOnly');
+  if (!el) return;
+  el.addEventListener('change', () => {
+    _audioOnly = !!el.checked;
+    log(_audioOnly ? 'm' : 'v',
+        _audioOnly ? '已停视频 —— 仅音频（诊断音频实时率）'
+                   : '恢复视频抓帧');
+  });
+}
 
 async function startCapture() {
   // 回声消除模式由用户在页面上选（见 #aecMode）——**二选一，不能同时开**：
@@ -1875,13 +1897,28 @@ async function startCapture() {
   const VIDEO_BOX_W = 640;
   const VIDEO_BOX_H = 640;
   const VIDEO_Q = ON_ANDROID ? 0.6 : 0.8;
-  // ⚠️ **25fps 不能降**：人脸服务要 24fps 输入。主线程的负担改由
-  //    「长边 640 + 编码移到浏览器后台线程」来消，而不是降帧率。
-  const VIDEO_TICK_MS = 40;          // 25fps
-  const VIDEO_BUFFER_LIMIT = 1e6;    // 上行积压超过 1MB 就跳过视频帧
+  // 目标 25fps（人脸服务要 24fps 输入）。但**音频优先**：一旦 AlsaServer
+  // 的采样跑不满实时，就沿 `VIDEO_TICK_LEVELS` 退档给音频让路 ——
+  // 2026-12-01 现场 16 场实测音频只有墙钟的 50~67%（ASR/唇动全程慢放），
+  // 而视频端到端每帧耗时 ~65~75ms（`_videoFrames` 只有 13~16fps），
+  // 两条链路在同一主线程/同一 socket 上互相踩。详见 `audioHealthTick`。
+  const VIDEO_TICK_MS = 40;          // 25fps（健康时的目标）
+  // 音频实时率连续 2s < 95% 就退一档；连续 5s ≥ 100% 再回升一档。
+  const VIDEO_TICK_LEVELS = [40, 60, 80, 120, 160, 240];
+  let _videoLevel = 0;
+  let _videoTickMs = VIDEO_TICK_MS;
+  let _alsaRtf = 1;                  // 最近一个窗口的音频实时率
+  let _rtfT = 0, _rtfSeen = 0, _rtfBad = 0, _rtfGood = 0;
+  let _rtfChunkSeen = 0, _chunkRate = 0;
+  let _vFramesTotal = 0, _vSkippedTotal = 0;
+  let _statsAt = 0;                  // 上次 client_stats 的墙钟
+  // ⚠️ **音频和视频共用一条上行 socket**：1MB 积压 ≈ 2.3s 的音频量，
+  //    音频会排在视频帧后面一起迟到。300KB ≈ 0.7s，更早让视频让路。
+  const VIDEO_BUFFER_LIMIT = 3e5;
   // 上次会话残留的定时器先清掉（重复 Start 否则会叠加抓帧）
   if (_videoTimer) { clearInterval(_videoTimer); _videoTimer = null; }
   if (_linkTimer) { clearInterval(_linkTimer); _linkTimer = null; }
+  if (_healthTimer) { clearInterval(_healthTimer); _healthTimer = null; }
   let _videoSkipped = 0, _videoFrames = 0;
 
   /** 抓帧用的 AudioContext 时刻 —— 在两次钟跳变之间用墙钟插值。
@@ -1921,12 +1958,18 @@ async function startCapture() {
     function videoTick() {
       _videoTimer = null;
       if (!running || !session) return;
+      // 诊断模式：停视频，单独观察音频实时率（#audioOnly）
+      if (_audioOnly) {
+        _videoTimer = setTimeout(videoTick, 200);
+        return;
+      }
       // ⚠️ **音频优先**：socket 积压说明上行跟不上，这时只跳视频帧。
       //    不跳的话 buffer 会越堆越多，音频块排在几百 KB 后面 ——
       //    服务端看到的仍是"音频时快时慢"，锚点拟合照样崩。
       if (session.ws && session.ws.bufferedAmount > VIDEO_BUFFER_LIMIT) {
         _videoSkipped++;
-        _videoTimer = setTimeout(videoTick, VIDEO_TICK_MS);
+        _vSkippedTotal++;
+        _videoTimer = setTimeout(videoTick, _videoTickMs);
         return;
       }
       const t0 = Date.now();
@@ -1937,12 +1980,13 @@ async function startCapture() {
       const ctxAt = smoothCtxNow();
       const shot = grab(VIDEO_BOX_W, VIDEO_BOX_H);
       if (!shot) {
-        _videoTimer = setTimeout(videoTick, VIDEO_TICK_MS);
+        _videoTimer = setTimeout(videoTick, _videoTickMs);
         return;
       }
       encodeJpeg(cv, VIDEO_Q, (b64, dataUrl) => {
         if (running && session && b64) {
           _videoFrames++;
+          _vFramesTotal++;
           // ⚠️ **只发这一路**。Omni 的 1s 帧与它是同一份字节，服务端
           //    到点自己转发（`session._maybe_feed_omni`）—— 前端不再
           //    多发一条，省掉每秒那一帧的重复上行。
@@ -1964,7 +2008,7 @@ async function startCapture() {
         if (!running || !session) return;
         // 自排程：把"上一帧总耗时"从 40ms 里扣掉，帧率钉在 25fps
         _videoTimer = setTimeout(
-          videoTick, Math.max(0, VIDEO_TICK_MS - (Date.now() - t0)));
+          videoTick, Math.max(0, _videoTickMs - (Date.now() - t0)));
       });
     }
     _videoTimer = setTimeout(videoTick, 0);
@@ -1982,11 +2026,93 @@ async function startCapture() {
     if (!running) return;
     const bu = (session && session.ws) ? session.ws.bufferedAmount : 0;
     log('k', `链路 10s：视频 ${(_videoFrames / 10).toFixed(1)}fps`
-           + `（积压跳过 ${_videoSkipped} 帧）`
+           + `（积压跳过 ${_videoSkipped} 帧，${_videoTickMs}ms/帧）`
+           + ` 音频实时率 ${(_alsaRtf * 100).toFixed(0)}%`
            + ` 上行积压 ${(bu / 1024).toFixed(0)}KB`);
     _videoFrames = 0; _videoSkipped = 0;
     if (selectedAudioSource() === 'alsa') alsaLogStats();
   }, 10000);
+
+  /** 每秒评估 AlsaServer 的采样实时率，驱动视频退档/回升。
+   *
+   *  rtf = 窗口内新增采样数 / (标称采样率 × 墙钟秒)。用 rtf 而不是"块率"：
+   *  块率只是客户端切片速度，rtf 直接回答「**单位墙钟时间采到了多少秒
+   *  音频**」—— ASR/唇动到底是不是慢放，就是这一个数。`alsaSamplesSeen`
+   *  在 alsaPush 里按收到的帧累加，不经过重采样，是原始采集量。
+   *
+   *  2026-12-01 现场：16 场会话 rtf 全是 0.50~0.67，视频 13~16fps
+   *  （端到端 ~70ms/帧）。音频、视频、AlsaServer 在同一台设备上抢 CPU，
+   *  视频是唯一能主动让路的一方 —— 实时率掉下 95% 就连退两档，稳定
+   *  回到 100% 持续 5s 再逐档回升。
+   */
+  function audioHealthTick() {
+    if (!running) return;
+    if (selectedAudioSource() !== 'alsa') return;
+    const now = Date.now();
+    if (!_rtfT) {
+      _rtfT = now; _rtfSeen = alsaSamplesSeen;
+      _rtfChunkSeen = alsaChunksSent;
+      return;
+    }
+    const dt = (now - _rtfT) / 1000;
+    if (dt < 1) return;
+    const rate = alsaRate || 16000;
+    _alsaRtf = (alsaSamplesSeen - _rtfSeen) / rate / dt;
+    _chunkRate = (alsaChunksSent - _rtfChunkSeen) / dt;
+    _rtfT = now; _rtfSeen = alsaSamplesSeen; _rtfChunkSeen = alsaChunksSent;
+    if (_alsaRtf < 0.95) { _rtfBad++; _rtfGood = 0; }
+    else if (_alsaRtf >= 1.0) { _rtfGood++; _rtfBad = 0; }
+    const before = _videoLevel;
+    if (_rtfBad >= 2 && _videoLevel < VIDEO_TICK_LEVELS.length - 1) {
+      _videoLevel++;
+    } else if (_rtfGood >= 5 && _videoLevel > 0) {
+      _videoLevel--;
+    }
+    _videoTickMs = VIDEO_TICK_LEVELS[_videoLevel];
+    if (before !== _videoLevel) {
+      log(_videoLevel > 0 ? 'e' : 'k',
+          `音频实时率 ${(_alsaRtf * 100).toFixed(0)}% —— 视频`
+          + (_videoLevel ? `退到 ${(1000 / _videoTickMs).toFixed(1)}fps`
+                         : '恢复到 25fps'));
+    }
+    if (_videoLevel === VIDEO_TICK_LEVELS.length - 1 && _rtfBad >= 6) {
+      // 视频已经让无可让，音频还是不满实时 ⇒ 瓶颈不在视频这条链路。
+      // 勾选「只发音频」再确认一次。
+      log('e', `视频已降到最低，音频实时率仍只有 `
+             + `${(_alsaRtf * 100).toFixed(0)}% —— 瓶颈在 AlsaServer/设备侧`
+             + `（请勾选「只发音频」复核；若仍 <100%，查设备采样/CPU）`);
+    }
+    if (now - _statsAt >= 5000) { _statsAt = now; sendClientStats(); }
+  }
+
+  /** 把客户端健康度报到服务端（服务端打一行 INFO）。
+   *  现场没有 console 可看 —— 音频丢在哪一段（AlsaServer / 主线程 /
+   *  上行积压），只能靠这几个数在服务端日志里拼出来。 */
+  function sendClientStats() {
+    if (!(session && session.ready && session.ws)) return;
+    if (session.ws.readyState !== WebSocket.OPEN) return;
+    session.send({
+      type: 'client_stats',
+      rtf: Number(_alsaRtf.toFixed(3)),
+      chunk_rate: Number(_chunkRate.toFixed(2)),
+      sample_rate: alsaRate,
+      channels: alsaChans,
+      samples_seen: alsaSamplesSeen,   // 与服务端 clock 对比 = 端到端少了多少
+      seq_gaps: alsaSeqGaps,           // AlsaServer → 浏览器 真丢的帧
+      rx_lag_ms: Math.round(alsaLastRxLag),
+      frames_sent: _vFramesTotal,
+      frames_skipped: _vSkippedTotal,
+      ws_buffered: session.ws.bufferedAmount || 0,
+      video_tick_ms: _videoTickMs,
+      audio_only: _audioOnly,
+    });
+  }
+
+  if (_healthTimer) clearInterval(_healthTimer);
+  _rtfT = 0; _rtfBad = 0; _rtfGood = 0; _videoLevel = 0;
+  _videoTickMs = VIDEO_TICK_MS; _statsAt = 0;
+  _healthTimer = setInterval(audioHealthTick, 1000);
+
   if (audioSrc === 'browser') {
     workletNode.port.postMessage({ command: 'start' });
   } else {
@@ -2168,18 +2294,39 @@ function alsaRefUse(ch) {
   return null;
 }
 
+/** 交错 s16 小端 payload → Int16Array 视图（**零拷贝**）。
+ *
+ *  AlsaServer 帧头 24 字节、payload 紧跟着，2 字节对齐；万一不对齐
+ *  （协议变了）返回 null，调用方退回 DataView，行为不变。
+ *
+ *  为什么要它：逐采样 `DataView.getInt16` 在真机 WebView 上比
+ *  Int16Array 下标访问慢一截，而 8 通道每帧要读 1.2 万次（下混两次 +
+ *  回采峰值），10 帧/s ≈ 每秒十几万次 —— 正好在"音频能不能跑满实时"
+ *  的最热路径上。
+ */
+function alsaS16View(payload) {
+  if ((payload.byteOffset & 1) === 0 && (payload.byteLength & 1) === 0) {
+    return new Int16Array(payload.buffer, payload.byteOffset,
+                          payload.byteLength >> 1);
+  }
+  return null;
+}
+
 /** 累计回采两路的峰值（int16，绝对值）。峰值比 RMS 判别力强得多：
  *  接了的那一路播报时是几千，没接的那一路永远只有 ±1~3。 */
 function alsaTrackRefPeak(payload, ch) {
   if (ch < 8) return;
   const n = Math.floor(payload.length / 2 / ch);
   if (n <= 0) return;
-  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const s16 = alsaS16View(payload);
+  const dv = s16 ? null
+                 : new DataView(payload.buffer, payload.byteOffset,
+                                payload.byteLength);
   for (let k = 0; k < 2; k++) {
     const c = ch - 2 + k;
     let p = alsaRefPeak[k];
     for (let i = 0; i < n; i++) {
-      const v = dv.getInt16((i * ch + c) * 2, true);
+      const v = s16 ? s16[i * ch + c] : dv.getInt16((i * ch + c) * 2, true);
       const a = v < 0 ? -v : v;
       if (a > p) p = a;
     }
@@ -2209,6 +2356,33 @@ function alsaDownmix(payload, ch, use) {
   const n = Math.floor(payload.length / 2 / ch);
   const out = new Float32Array(Math.max(0, n));
   if (n <= 0) return out;
+  const s16 = alsaS16View(payload);
+  if (s16) {
+    if (use && use.length === 1) {          // 单通道：最常见的热路径
+      const c = use[0];
+      for (let i = 0; i < n; i++) out[i] = s16[i * ch + c] / 32768;
+      return out;
+    }
+    if (use && use.length) {
+      const k = use.length;
+      for (let i = 0; i < n; i++) {
+        const base = i * ch;
+        let s = 0;
+        for (let j = 0; j < k; j++) s += s16[base + use[j]];
+        out[i] = (s / k) / 32768;
+      }
+      return out;
+    }
+    if (use) return out;                     // 空通道集：全零（旧行为）
+    for (let i = 0; i < n; i++) {
+      const base = i * ch;
+      let s = 0;
+      for (let c = 0; c < ch; c++) s += s16[base + c];
+      out[i] = (s / ch) / 32768;
+    }
+    return out;
+  }
+  // 兜底：非 2 字节对齐（协议变更时）走 DataView，语义与旧版一致
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   for (let i = 0; i < n; i++) {
     const base = i * ch;
@@ -3055,6 +3229,7 @@ $('btnStop').onclick = async () => {
   running = false;
   if (_videoTimer) { clearInterval(_videoTimer); _videoTimer = null; }
   if (_linkTimer) { clearInterval(_linkTimer); _linkTimer = null; }
+  if (_healthTimer) { clearInterval(_healthTimer); _healthTimer = null; }
   stopAlsaSource();
   if (workletNode) { try { workletNode.port.postMessage({ command: 'stop' }); } catch (e) {} }
   if (session) await session.stop('user_stop');
@@ -3075,6 +3250,7 @@ initCamAspect();
 initCamFix();
 initCamSqueeze();
 initCamAutoRot();
+initAudioOnlyToggle();
 window.addEventListener('resize', () => { applyStageAspect(); });
 log('k', `就绪。当前回声消除模式：${selectedAecMode()}`
        + `（选算法服务请外放，别戴耳机）`);
