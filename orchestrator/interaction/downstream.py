@@ -226,6 +226,10 @@ class InteractionDownstream:
         self.session_id = session_id
         self._events = queue.SimpleQueue()
         self._feedback = {}
+        #: 旧回复已经开播时，新句的正文和晚到的垫话先排在这里。
+        self._held_speech: list = []
+        self._old_reply_started = False
+        self._old_reply_heard = False
         self._expression_revision = 0
         self._on_output = on_output
         self._output_queue = asyncio.Queue()
@@ -411,8 +415,53 @@ class InteractionDownstream:
             finally:
                 await asyncio.to_thread(self.ic.close)
 
+    def _playback_active(self) -> bool:
+        engine = getattr(self.ic, "engine", None)
+        if engine is None:
+            return False
+        return bool(engine.state.session.playback_active)
+
+    def _flush_held_speech(self) -> List[DownstreamAction]:
+        """旧回复真正出过声、并且已经停了，才把排在它后面的新内容放出来。"""
+        playing = self._playback_active()
+        if self._old_reply_started and playing:
+            self._old_reply_heard = True
+        if self._old_reply_started and self._old_reply_heard and not playing:
+            held = self._held_speech
+            self._held_speech = []
+            self._old_reply_started = False
+            self._old_reply_heard = False
+            return held
+        return []
+
+    def _drop_held_speech(self) -> None:
+        self._held_speech = []
+        self._old_reply_started = False
+        self._old_reply_heard = False
+
+    def _speak_or_hold(self, event: dict, speak: DownstreamAction) -> List[DownstreamAction]:
+        """旧回复的正文直接播。它开播之后，新内容排队。
+
+        新句的垫话在旧回复还没开播时直接播。新句的正式正文只要旧回合还
+        待放行，就先排队，等旧回复播完。
+        """
+        release = self.agent._release
+        on_release = release is not None and (event.get("ci"), event.get("epoch")) == release
+        if on_release and event.get("kind") != "feedback":
+            self._old_reply_started = True
+            return [speak]
+        if self._old_reply_started and self._playback_active():
+            self._held_speech.append(speak)
+            return []
+        if event.get("kind") == "feedback":
+            return [speak]
+        if release is not None and not on_release:
+            self._held_speech.append(speak)
+            return []
+        return [speak]
+
     def _drain_events(self) -> List[DownstreamAction]:
-        actions = []
+        actions = self._flush_held_speech()
         while True:
             try:
                 source, event = self._events.get_nowait()
@@ -421,6 +470,8 @@ class InteractionDownstream:
             if source == "action":
                 if event.get("type") in ("answer", "yield", "end"):
                     self._feedback.clear()
+                if event.get("type") in ("yield", "end"):
+                    self._drop_held_speech()
                 if self.agent._failed and event.get("type") == "answer":
                     # A new user turn explicitly establishes a fresh RPC/context.
                     self.agent.close(timeout=0)
@@ -455,6 +506,7 @@ class InteractionDownstream:
                     continue
                 kind = event.get("type")
                 if kind == "agent.state" and self.agent.is_current(event):
+                    self.agent.observe_status(event.get("ci"), event.get("epoch"), event.get("status"))
                     self.ic.apply_agent(status=event.get("status"),
                                         session_end_pending=event.get("session_end_pending"))
                 elif kind == "agent.text" and self.agent.is_current(event, text=True):
@@ -464,12 +516,14 @@ class InteractionDownstream:
                         if event["is_final"]:
                             text = self._feedback.pop(key)
                             if text:
-                                actions.append(Speak(text=text, guard=lambda event=event, client=self.agent: client.is_current(event, text=True)))
+                                speak = Speak(text=text, guard=lambda event=event, client=self.agent: client.is_current(event, text=True))
+                                actions.extend(self._speak_or_hold(event, speak))
                     else:
-                        actions.append(Speak(text=event["text"],
-                                             stream_id=f"agent:{event['ci']}:{event['stream_id']}",
-                                             is_final=event["is_final"],
-                                             guard=lambda event=event, client=self.agent: client.is_current(event, text=True)))
+                        speak = Speak(text=event["text"],
+                                      stream_id=f"agent:{event['ci']}:{event['stream_id']}",
+                                      is_final=event["is_final"],
+                                      guard=lambda event=event, client=self.agent: client.is_current(event, text=True))
+                        actions.extend(self._speak_or_hold(event, speak))
                 elif kind in ("agent.error", "agent.disconnect"):
                     self._feedback.clear()
                     if kind == "agent.disconnect" or self.agent.is_current(event):

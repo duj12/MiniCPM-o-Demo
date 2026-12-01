@@ -51,6 +51,97 @@ def test_control_and_vision_correlation_and_optional_payload():
         client.close()
 
 
+def test_insert_uses_the_pending_epoch_after_a_newer_answer():
+    client = AgentClient("127.0.0.1:1", session_id="room", on_event=lambda event: None)
+    try:
+        first = action(client, "answer", transcript="今天天气怎么样")
+        client.observe_status(first.ci, first.epoch, "PENDING_ANNOUNCE")
+        second = action(client, "answer", transcript="帮我订个会议室")
+        inserted = action(client, "insert")
+        assert (inserted.ci, inserted.epoch) == (first.ci, first.epoch)
+        client.observe_status(first.ci, first.epoch, "IDLE")
+        follow = action(client, "insert")
+        assert (follow.ci, follow.epoch) == (second.ci, second.epoch)
+    finally:
+        client.close()
+
+
+def test_old_reply_plays_and_newer_speech_waits_until_it_finishes():
+    value = host()
+    try:
+        first = action(value.agent, "answer", transcript="今天天气怎么样")
+        value._events.put(("agent", {
+            "type": "agent.state", "status": "PENDING_ANNOUNCE",
+            "ci": first.ci, "epoch": first.epoch,
+        }))
+        assert value._drain_events() == []
+        second = action(value.agent, "answer", transcript="帮我订个会议室")
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "feedback",
+            "ci": second.ci, "epoch": second.epoch,
+            "stream_id": "f", "text": "正在检索知识库", "is_final": True,
+        }))
+        filler = [item.text for item in value._drain_events() if isinstance(item, Speak)]
+        assert filler == ["正在检索知识库"]
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "answer",
+            "ci": first.ci, "epoch": first.epoch,
+            "stream_id": "old", "text": "魔珐科技是", "is_final": False,
+        }))
+        old = [item.text for item in value._drain_events() if isinstance(item, Speak)]
+        assert old == ["魔珐科技是"]
+        value.ic.apply("apply_playback_active", playback_active=True)
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "answer",
+            "ci": second.ci, "epoch": second.epoch,
+            "stream_id": "new", "text": "会议室订好了", "is_final": True,
+        }))
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "feedback",
+            "ci": second.ci, "epoch": second.epoch,
+            "stream_id": "f2", "text": "我再查一下", "is_final": True,
+        }))
+        assert [item for item in value._drain_events() if isinstance(item, Speak)] == []
+        value.ic.apply("apply_playback_active", playback_active=False)
+        released = [item.text for item in value._drain_events() if isinstance(item, Speak)]
+        assert released == ["会议室订好了", "我再查一下"]
+    finally:
+        value.ic.close()
+        value.agent.close()
+
+
+def test_yield_drops_speech_queued_behind_the_old_reply():
+    value = host()
+    try:
+        first = action(value.agent, "answer", transcript="今天天气怎么样")
+        value._events.put(("agent", {
+            "type": "agent.state", "status": "PENDING_ANNOUNCE",
+            "ci": first.ci, "epoch": first.epoch,
+        }))
+        value._drain_events()
+        second = action(value.agent, "answer", transcript="帮我订个会议室")
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "answer",
+            "ci": first.ci, "epoch": first.epoch,
+            "stream_id": "old", "text": "魔珐科技是", "is_final": True,
+        }))
+        value._drain_events()
+        value.ic.apply("apply_playback_active", playback_active=True)
+        value._events.put(("agent", {
+            "type": "agent.text", "kind": "answer",
+            "ci": second.ci, "epoch": second.epoch,
+            "stream_id": "new", "text": "会议室订好了", "is_final": True,
+        }))
+        assert [item for item in value._drain_events() if isinstance(item, Speak)] == []
+        value._events.put(("action", {"type": "yield"}))
+        value._drain_events()
+        value.ic.apply("apply_playback_active", playback_active=False)
+        assert [item for item in value._drain_events() if isinstance(item, Speak)] == []
+    finally:
+        value.ic.close()
+        value.agent.close()
+
+
 def test_answer_carries_asr_perception_fields():
     """P05 感知字段要真的上线；没测到的那些必须保持"未置位"。"""
     client = AgentClient("127.0.0.1:1", session_id="room", on_event=lambda event: None)
